@@ -7,7 +7,7 @@
 
 <p align="center">Track software health. Spot trouble early.</p>
 
-<p align="center">A terminal dashboard for Arch Linux and Omarchy: what the next update brings, what is already failing, and how busy the machine is. It only reads and never asks for root.</p>
+<p align="center">A terminal dashboard for Arch Linux and Omarchy: what the next update brings, what is already failing, and the live load of CPU, RAM, GPU and network. It only reads and never asks for root.</p>
 
 <p align="center">
   <img src="docs/scan.gif" alt="The eye glances from tile to tile while the scan runs" width="100%">
