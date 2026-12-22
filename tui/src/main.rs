@@ -10,6 +10,7 @@ mod plain;
 mod panels;
 mod palette;
 mod pictures;
+mod settings;
 mod sixel;
 mod source;
 mod stage;
@@ -29,7 +30,7 @@ use ratatui::crossterm::event::{self, Event as TermEvent, KeyCode, KeyEvent, Key
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 
-use app::{App, Page, Pane};
+use app::{App, Pane};
 use motion::Motion;
 use source::{Msg, Scan};
 use theme::Theme;
@@ -110,8 +111,9 @@ part of the hardware; up/down, PgUp/PgDn and Home/End select a row; enter opens
 the selection; / filters the focused list; j shows the journal of the selected
 problem; c copies the text of the open window; e exports a Markdown report to
 ~/rumb-exports; esc closes or clears, and with nothing open shows the options in
-the eye, where left/right change the theme that rumb remembers and typing
-filters the themes; r rescans; q quits.
+the eye: tab moves between the theme and the frames per second of the eye,
+left/right change them, typing filters the themes, and rumb remembers both;
+r rescans; q quits.
 
 The dashboard needs a terminal of at least 80x24; a smaller one shows the size
 it needs. A terminal that cannot show pictures gets the page in characters,
@@ -250,6 +252,7 @@ enum Action {
     CopyLink,
     Theme(bool),
     ThemeFilter,
+    Rate(bool),
 }
 
 fn on_key(app: &mut App, key: KeyEvent, page: [usize; 3], now: Instant) -> Action {
@@ -259,15 +262,19 @@ fn on_key(app: &mut App, key: KeyEvent, page: [usize; 3], now: Instant) -> Actio
     if app.options {
         app.options_used = now;
         match key.code {
+            KeyCode::Tab | KeyCode::BackTab => app.at_rate = !app.at_rate,
+            KeyCode::Left | KeyCode::Right if app.at_rate => return Action::Rate(key.code == KeyCode::Right),
             KeyCode::Left => return Action::Theme(false),
             KeyCode::Right => return Action::Theme(true),
-            KeyCode::Esc if !app.theme_filter.is_empty() => app.theme_filter.clear(),
+            KeyCode::Esc if !app.at_rate && !app.theme_filter.is_empty() => app.theme_filter.clear(),
             KeyCode::Esc => app.toggle_options(now),
             KeyCode::Backspace => {
+                app.at_rate = false;
                 app.theme_filter.pop();
                 return Action::ThemeFilter;
             }
             KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.at_rate = false;
                 app.theme_filter.push(ch);
                 return Action::ThemeFilter;
             }
@@ -449,6 +456,7 @@ fn run(terminal: &mut DefaultTerminal, options: &Options, script: Option<PathBuf
     let mut app = App::new(options.demo, animate, Instant::now());
     app.pictures = pictures.is_some();
     app.theme.clone_from(&theme.name);
+    app.rate = settings::rate(settings::saved("fps").as_deref());
     let mut motion = Motion::new(animate, Instant::now());
     let programs = std::sync::Arc::new(AtomicBool::new(false));
     let samples = hardware::watch(options.demo, programs.clone());
@@ -549,7 +557,7 @@ fn run(terminal: &mut DefaultTerminal, options: &Options, script: Option<PathBuf
         let timeout = if clock.stopped.is_some() {
             if pictures.as_ref().is_some_and(pictures::Pictures::waiting) { pictures::FRAME } else { Duration::from_millis(500) }
         } else if page::moving(&app, &motion, now) {
-            let frame = if app.page == Page::Eye && !app.hardware.now.battery { pictures::FRAME } else { pictures::FRAME * 2 };
+            let frame = pictures::FRAME * (60 / app.frame_rate());
             if real >= next_frame {
                 next_frame = (next_frame + frame).max(Instant::now());
             }
@@ -590,6 +598,7 @@ fn run(terminal: &mut DefaultTerminal, options: &Options, script: Option<PathBuf
                     fresh.hardware = app.hardware.clone();
                     fresh.hardware_at = app.hardware_at;
                     fresh.theme.clone_from(&theme.name);
+                    fresh.rate = app.rate;
                     for (list, old) in fresh.lists.iter_mut().zip(&app.lists) {
                         list.filter.clone_from(&old.filter);
                     }
@@ -609,8 +618,14 @@ fn run(terminal: &mut DefaultTerminal, options: &Options, script: Option<PathBuf
                         _ => filter_theme(theme, &app.theme_filter),
                     }
                     app.theme.clone_from(&theme.name);
-                    if let Err(error) = theme::save(&theme.name) {
+                    if let Err(error) = settings::save("theme", &theme.name) {
                         app.status = Some((format!("theme not saved: {error}"), false, clock.now()));
+                    }
+                }
+                Action::Rate(forward) => {
+                    app.rate = settings::step_rate(app.rate, forward);
+                    if let Err(error) = settings::save("fps", &app.rate.to_string()) {
+                        app.status = Some((format!("frame rate not saved: {error}"), false, clock.now()));
                     }
                 }
                 Action::CopyCommand => {
@@ -646,6 +661,7 @@ fn run(terminal: &mut DefaultTerminal, options: &Options, script: Option<PathBuf
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::Page;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::style::{Color, Modifier};
@@ -1212,19 +1228,25 @@ mod tests {
         assert!(keys(&mut app).ends_with("Esc options   ·   r rescan   ·   q quit"), "{}", keys(&mut app));
         press(&mut app, &[KeyCode::Esc]);
         assert!(app.options);
-        assert_eq!(keys(&mut app), "type to filter   ·   ←→ change   ·   Esc close");
+        assert_eq!(keys(&mut app), "type to filter   ·   Tab select   ·   ←→ change   ·   Esc close");
         assert_eq!(press(&mut app, &[KeyCode::Char('3'), KeyCode::Down, KeyCode::Char('q')]), Action::ThemeFilter);
         assert!(app.visible[2] && app.lists[0].selected == 0);
         assert_eq!(app.theme_filter, "3q");
-        assert_eq!(keys(&mut app), "type to filter   ·   ←→ change   ·   Esc clear");
+        assert_eq!(keys(&mut app), "type to filter   ·   Tab select   ·   ←→ change   ·   Esc clear");
         assert_eq!(press(&mut app, &[KeyCode::Backspace]), Action::ThemeFilter);
         assert_eq!(app.theme_filter, "3");
         assert_eq!(press(&mut app, &[KeyCode::Left]), Action::Theme(false));
         assert_eq!(press(&mut app, &[KeyCode::Right]), Action::Theme(true));
         press(&mut app, &[KeyCode::Esc]);
         assert!(app.options && app.theme_filter.is_empty());
+        assert_eq!(press(&mut app, &[KeyCode::Tab, KeyCode::Left]), Action::Rate(false));
+        assert_eq!(press(&mut app, &[KeyCode::Right]), Action::Rate(true));
+        assert_eq!(press(&mut app, &[KeyCode::BackTab, KeyCode::Right]), Action::Theme(true));
+        assert_eq!(press(&mut app, &[KeyCode::Tab, KeyCode::Char('l'), KeyCode::Right]), Action::Theme(true));
+        press(&mut app, &[KeyCode::Tab]);
+        assert_eq!(keys(&mut app), "type to filter   ·   Tab select   ·   ←→ change   ·   Esc close");
         press(&mut app, &[KeyCode::Esc]);
-        assert!(!app.options);
+        assert!(!app.options && !app.at_rate && app.theme_filter.is_empty());
 
         app.lists[0].filter = "pkg".into();
         assert!(!keys(&mut app).contains("Esc options"));
@@ -1294,23 +1316,38 @@ mod tests {
             let words = page_words(&mut app, 80, 24);
             assert!(words.last().unwrap().contains("Esc options") && words.last().unwrap().contains("q quit"), "{:?}", words.last());
         }
-        assert!(!page_words(&mut app, 80, 24).contains(&"OPTIONS".to_string()));
+        assert!(!page_words(&mut app, 80, 24).contains(&"THEME   EYE".to_string()));
         press(&mut app, &[KeyCode::Esc, KeyCode::Char('n'), KeyCode::Char('o')]);
         app.skipped = true;
         for (width, height) in [(80, 24), (120, 40), (150, 30)] {
             let words = page_words(&mut app, width, height);
-            assert!(words.contains(&"OPTIONS".to_string()) && words.contains(&"filter no▌".to_string()), "{width}x{height}: {words:?}");
+            assert!(words.contains(&"THEME   EYE".to_string()) && words.contains(&"filter no▌".to_string()), "{width}x{height}: {words:?}");
             assert!(words.last().unwrap().contains("type to filter") && words.last().unwrap().contains("Esc clear"));
         }
         app.fit_page(page::page_for(&app, 358, 97, (10, 21)));
         assert!(app.options && app.eye_shown());
         app.fit_page(page::page_for(&app, 80, 24, (10, 21)));
         press(&mut app, &[KeyCode::Esc, KeyCode::Esc]);
-        assert!(!app.options && !page_words(&mut app, 80, 24).contains(&"OPTIONS".to_string()));
+        assert!(!app.options && !page_words(&mut app, 80, 24).contains(&"THEME   EYE".to_string()));
         app.visible = [false, true, false, false, false];
         app.fit_page(page::page_for(&app, 80, 11, (10, 21)));
         press(&mut app, &[KeyCode::Esc]);
-        assert!(page_words(&mut app, 80, 11).contains(&"OPTIONS".to_string()));
+        assert!(page_words(&mut app, 80, 11).contains(&"THEME   EYE".to_string()));
+    }
+
+    #[test]
+    fn the_rate_of_the_eye_is_the_chosen_one_and_lower_on_battery() {
+        assert_eq!([None, Some("30"), Some("15"), Some("0"), Some("120"), Some("fast")].map(settings::rate), [60, 30, 15, 60, 60, 60]);
+        assert_eq!([60, 30, 15].map(|rate| (settings::step_rate(rate, false), settings::step_rate(rate, true))), [(30, 15), (15, 60), (60, 30)]);
+        let mut app = App::new(true, true, Instant::now());
+        app.page = Page::Eye;
+        for (rate, battery) in [(60, 30), (30, 30), (15, 15)] {
+            app.rate = rate;
+            std::sync::Arc::make_mut(&mut app.hardware).now.battery = false;
+            assert_eq!(app.frame_rate(), rate);
+            std::sync::Arc::make_mut(&mut app.hardware).now.battery = true;
+            assert_eq!(app.frame_rate(), battery);
+        }
     }
 
     #[test]

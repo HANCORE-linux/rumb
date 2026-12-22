@@ -688,7 +688,7 @@ pub fn values(app: &App, panels: bool, columns: Vec<(usize, usize)>, held: &dyn 
 fn options(app: &App) -> Options {
     let matches = crate::theme::matching(&app.theme_filter);
     let position = matches.iter().position(|name| *name == app.theme).map_or(0, |index| index + 1);
-    Options { theme: app.theme.clone(), filter: app.theme_filter.clone(), position, matches: matches.len() }
+    Options { theme: app.theme.clone(), filter: app.theme_filter.clone(), position, matches: matches.len(), at_rate: app.at_rate, rate: app.rate, battery: app.hardware.now.battery }
 }
 
 fn draw_lines(plan: &Layout, app: &App, panels: bool, held: &dyn Fn(Target) -> bool, pal: &Palette, now: Instant, scene: &mut Scene) {
@@ -1005,9 +1005,12 @@ fn gaze(plan: &Layout, app: &App, motion: &Motion, pal: &Palette, now: Instant) 
         look.shift.1 += 1.5 * wave(3.0 * cycle) - 0.9 * wave(4.0 * cycle);
         look.pupil = 4.2 * wave(3.0 * cycle - 0.08) + 2.0 * wave(5.0 * cycle + 0.18) + 4.0 - 5.8 * (aim.0.hypot(aim.1) / 0.85).min(1.0);
     }
+    let free = 1.0 - look.dilate;
+    look.shift = (look.shift.0 * free, look.shift.1 * free);
+    look.pupil = look.pupil * free + 4.0 * look.dilate;
     look.enlarge = 1.0 / plan.eye - 1.0;
     look.fibers = page::fibers(app);
-    look.aim = current.map(|target| (tint(kind_of(target).unwrap_or(0)), smooth((seconds(since) - 0.1) / 0.25)));
+    look.aim = current.map(|target| (tint(kind_of(target).unwrap_or(0)), smooth((seconds(since) - 0.1) / 0.25) * free));
     (look.code, look.typing, look.scroll) = if motion.enabled() {
         motion.pupil(now)
     } else {
@@ -1241,7 +1244,7 @@ impl Part {
                     lines.extend(detail.meters.iter().flat_map(|chart| &chart.rows).map(|(name, _, value)| format!("{name}   {value}")));
                     lines.extend((detail.more > 0).then(|| format!("↓ {} more", detail.more)));
                 }
-                Item::Pupil(options, ..) => lines.extend(crate::ink::option_lines(options, 22, 24)),
+                Item::Pupil(options, ..) => lines.extend(crate::ink::option_lines(options).into_iter().map(|line| line.text)),
                 Item::Frame(_) | Item::Panel { .. } | Item::Wire(_) => {}
             }
         }

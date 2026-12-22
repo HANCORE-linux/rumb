@@ -1,11 +1,13 @@
 //! Lines, letters and the words in the pupil, drawn with tiny-skia.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use ratatui::style::Color;
 use tiny_skia::{Color as SkColor, FillRule, LineCap, Mask, Paint, PathBuilder, Pixmap, Stroke, StrokeDash, Transform};
 
 use crate::palette::{Palette, mix};
+use crate::settings::RATES;
 
 pub fn sk(color: Color, alpha: f32) -> SkColor {
     let a = (alpha.clamp(0.0, 1.0) * 255.0) as u8;
@@ -109,6 +111,9 @@ pub struct Options {
     pub filter: String,
     pub position: usize,
     pub matches: usize,
+    pub at_rate: bool,
+    pub rate: u32,
+    pub battery: bool,
 }
 
 #[derive(Clone)]
@@ -297,36 +302,78 @@ pub fn brightness(color: Color) -> f32 {
     }
 }
 
-/// The options in the pupil, for `room_up` characters on the filter line and `room` on the theme line.
-pub fn option_lines(options: &Options, room_up: usize, room: usize) -> [String; 4] {
-    let value = &options.theme;
-    let value: String = if value.chars().count() + 4 > room { value.chars().take(room.saturating_sub(5)).chain(['…']).collect() } else { value.clone() };
-    let typed = format!("filter {}▌", options.filter);
-    let count = typed.chars().count();
-    let typed: String = if count > room_up { "filter …".chars().chain(typed.chars().skip(count + 8 - room_up.max(9))).collect() } else { typed };
-    let (second, third) = if options.filter.is_empty() {
-        (String::new(), "theme".to_string())
-    } else if options.matches == 0 {
-        (typed, "no match".to_string())
-    } else {
-        (typed, format!("theme · {} of {}", options.position, options.matches))
-    };
-    ["OPTIONS".to_string(), second, third, format!("← {value} →")]
+/// How the chosen letters of an option stand out.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Mark {
+    Under,
+    Filled,
+}
+
+/// A line of the options: its letters, their size, where it is in the pupil in parts of its radius, and the chosen letters.
+pub struct OptionLine {
+    pub text: String,
+    pub size: f32,
+    pub y: f32,
+    pub chosen: Option<(Range<usize>, Mark)>,
+}
+
+pub fn option_lines(options: &Options) -> Vec<OptionLine> {
+    const TABS: &str = "THEME   EYE";
+    let line = |text: String, size: f32, y: f32| OptionLine { text, size, y, chosen: None };
+    let tabs = OptionLine { chosen: Some((if options.at_rate { 8..11 } else { 0..5 }, Mark::Under)), ..line(TABS.into(), 16.0, -0.46) };
+    if options.at_rate {
+        let text = RATES.map(|rate| rate.to_string()).join("   ");
+        let chosen = options.rate.to_string();
+        let filled = text.find(&chosen).map(|at| (at..at + chosen.len(), Mark::Filled));
+        let unit = if options.battery && options.rate > 30 { "fps · 30 on battery" } else { "fps" };
+        return vec![tabs, OptionLine { chosen: filled, ..line(text, 27.0, 0.03) }, line(unit.into(), 15.0, 0.42)];
+    }
+    let name: String = if options.theme.chars().count() > 18 { options.theme.chars().take(17).chain(['…']).collect() } else { options.theme.clone() };
+    let mut lines = vec![tabs, line(format!("← {name} →"), 27.0, 0.03)];
+    if !options.filter.is_empty() {
+        let typed = format!("filter {}▌", options.filter);
+        let count = typed.chars().count();
+        lines.push(line(if count > 22 { "filter …".chars().chain(typed.chars().skip(count - 14)).collect() } else { typed }, 15.0, 0.42));
+        lines.push(line(if options.matches == 0 { "no match".into() } else { format!("{} of {}", options.position, options.matches) }, 13.0, 0.62));
+    }
+    lines
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn options(filter: &str, position: usize, matches: usize) -> Options {
+        Options { theme: "blackgold".into(), filter: filter.into(), position, matches, at_rate: false, rate: 60, battery: false }
+    }
+
+    fn texts(options: &Options) -> Vec<String> {
+        option_lines(options).into_iter().map(|line| line.text).collect()
+    }
+
+    fn chosen(options: &Options) -> Vec<(String, Mark)> {
+        option_lines(options).into_iter().filter_map(|line| line.chosen.map(|(range, mark)| (line.text.chars().skip(range.start).take(range.len()).collect(), mark))).collect()
+    }
+
     #[test]
     fn the_pupil_options_show_the_filter_and_its_matches() {
-        let options = |filter: &str, position, matches| Options { theme: "blackgold".into(), filter: filter.into(), position, matches };
-        assert_eq!(option_lines(&options("", 12, 50), 20, 20), ["OPTIONS", "", "theme", "← blackgold →"]);
-        assert_eq!(option_lines(&options("black", 1, 5), 20, 20), ["OPTIONS", "filter black▌", "theme · 1 of 5", "← blackgold →"]);
-        assert_eq!(option_lines(&options("xyz", 0, 0), 20, 20)[2], "no match");
-        let long = option_lines(&options("catppuccin-latte", 1, 1), 16, 12);
-        assert_eq!(long[1], "filter …n-latte▌");
-        assert_eq!(long[3], "← blackgo… →");
+        assert_eq!(texts(&options("", 12, 50)), ["THEME   EYE", "← blackgold →"]);
+        assert_eq!(chosen(&options("", 12, 50)), [("THEME".to_string(), Mark::Under)]);
+        assert_eq!(texts(&options("black", 1, 5)), ["THEME   EYE", "← blackgold →", "filter black▌", "1 of 5"]);
+        assert_eq!(texts(&options("xyz", 0, 0))[3], "no match");
+        let long = texts(&Options { theme: "a-theme-with-a-long-name".into(), ..options("a-filter-that-is-too-long", 1, 1) });
+        assert_eq!(long[1..3], ["← a-theme-with-a-lo… →", "filter …t-is-too-long▌"]);
+    }
+
+    #[test]
+    fn the_pupil_options_show_the_rates_and_the_chosen_one() {
+        for rate in RATES {
+            let options = Options { at_rate: true, rate, ..options("black", 1, 5) };
+            assert_eq!(texts(&options), ["THEME   EYE", "15   30   60", "fps"]);
+            assert_eq!(chosen(&options), [("EYE".to_string(), Mark::Under), (rate.to_string(), Mark::Filled)]);
+        }
+        let battery = |rate| texts(&Options { at_rate: true, rate, battery: true, ..options("", 12, 50) })[2].clone();
+        assert_eq!(RATES.map(battery), ["fps", "fps", "fps · 30 on battery"]);
     }
 
     fn lines(text: &str, split: Option<usize>, rooms: &[usize]) -> Vec<String> {

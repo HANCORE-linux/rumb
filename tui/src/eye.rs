@@ -7,10 +7,10 @@ use std::sync::OnceLock;
 use std::thread;
 
 use ratatui::style::Color;
-use tiny_skia::{Color as SkColor, Pixmap};
+use tiny_skia::{Color as SkColor, Paint, Pixmap, Rect, Transform};
 
 use crate::canvas::{Canvas, Pt, blend, copy, gray, lerp, on_circle, smooth, spare, wave};
-use crate::ink::{Atlas, Fiber, Glyphs, Options, Rain, breaks, brightness, fitting_atlas, noise, option_lines, pupil_inks, sized_atlas, sk, type_line, wrap};
+use crate::ink::{Atlas, Fiber, Glyphs, Mark, OptionLine, Options, Rain, breaks, brightness, fitting_atlas, noise, option_lines, pupil_inks, sized_atlas, sk, type_line, wrap};
 use crate::palette::{Palette, mix};
 
 /// Half the width of the eye and the depth of its upper and lower lid.
@@ -1068,23 +1068,36 @@ fn lens(pixmap: &mut Pixmap, ic: Pt, scale: f32, pupil: f32, look: &Look, tones:
     SAMPLES.set(samples);
 }
 
-/// The lines of the options: the size of their letters and where they are in the pupil, in parts of its radius.
-const LINES: [(f32, f32); 4] = [(13.0, -0.52), (17.0, -0.27), (15.0, 0.0), (30.0, 0.27)];
-
 /// The largest letters with which a line of the options stays inside the pupil.
-fn option_atlas(line: &str, (size, y): (f32, f32), radius: f32, scale: f32, unit: f32) -> Option<&'static Atlas> {
-    let off = (y * radius).abs() + 0.35 * size * unit;
+fn option_atlas(line: &OptionLine, radius: f32, scale: f32, unit: f32) -> Option<&'static Atlas> {
+    let off = (line.y * radius).abs() + 0.35 * line.size * unit;
     let wide = 2.0 * (radius * radius - off * off).max(0.0).sqrt() - 18.0 * scale;
-    fitting_atlas(size * unit, wide / line.chars().count().max(1) as f32)
+    fitting_atlas(line.size * unit, wide / line.text.chars().count().max(1) as f32)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn option_words(pixmap: &mut Pixmap, ic: Pt, radius: f32, scale: f32, unit: f32, show: f32, options: &Options, pal: &Palette, clip: &dyn Fn(f32, f32) -> f32) {
-    for (line, place) in option_lines(options, 22, 24).iter().zip(LINES) {
-        let Some(atlas) = option_atlas(line, place, radius, scale, unit) else { continue };
-        let chars: Glyphs = line.chars().map(|ch| (ch, sk(pal.page, show))).collect();
-        let x = (ic.0 - chars.len() as f32 * atlas.advance as f32 / 2.0).round();
-        type_line(pixmap, atlas, x, ic.1 + place.1 * radius + atlas.ascent as f32 - atlas.height as f32 * 0.5, &chars, clip);
+    for line in option_lines(options) {
+        let Some(atlas) = option_atlas(&line, radius, scale, unit) else { continue };
+        let (wide, high) = (atlas.advance as f32, atlas.height as f32);
+        let x = (ic.0 - line.text.chars().count() as f32 * wide / 2.0).round();
+        let y = (ic.1 + line.y * radius).round();
+        let half = (high * 0.62).round();
+        let bar = line.chosen.as_ref().and_then(|(chosen, mark)| {
+            let (pad, top, bottom) = match mark {
+                Mark::Under => (0.0, y + half, y + half + (1.6 * unit).round().max(1.0)),
+                Mark::Filled => ((wide * 0.6).round(), y - half, y + half),
+            };
+            Rect::from_ltrb(x + chosen.start as f32 * wide - pad, top, x + chosen.end as f32 * wide + pad, bottom)
+        });
+        if let Some(bar) = bar {
+            let mut paint = Paint::default();
+            paint.set_color(sk(pal.page, show));
+            pixmap.fill_rect(bar, &paint, Transform::identity(), None);
+        }
+        let filled = |at: usize| line.chosen.as_ref().is_some_and(|(chosen, mark)| *mark == Mark::Filled && chosen.contains(&at));
+        let chars: Glyphs = line.text.chars().enumerate().map(|(at, ch)| (ch, sk(if filled(at) { pal.options } else { pal.page }, show))).collect();
+        type_line(pixmap, atlas, x, y + atlas.ascent as f32 - high * 0.5, &chars, clip);
     }
 }
 
@@ -1505,18 +1518,18 @@ mod tests {
 
     #[test]
     fn the_options_stay_inside_the_pupil() {
-        let options = |theme: &str, filter: &str| Options { theme: theme.into(), filter: filter.into(), position: 12, matches: 51 };
+        let options = |theme: &str, filter: &str, at_rate| Options { theme: theme.into(), filter: filter.into(), position: 12, matches: 51, at_rate, rate: 60, battery: true };
         for (scale, eye) in [(1.05, 1.0), (1.05, 0.55), (0.8, 0.7), (1.6, 1.0)] {
             let (radius, unit) = ((REST + IRIS * 0.10) * scale * eye, scale);
-            for lines in [options("labra", ""), options("catppuccin-latte", "catppuccin-latte"), options("a-theme-with-a-very-long-name", "a-filter-that-is-far-too-long")].map(|options| option_lines(&options, 22, 24)) {
+            for options in [options("labra", "", false), options("catppuccin-latte", "catppuccin-latte", false), options("a-theme-with-a-very-long-name", "a-filter-that-is-far-too-long", false), options("labra", "", true)] {
                 let mut below = f32::MIN;
-                for (line, place) in lines.iter().zip(LINES).filter(|(line, _)| !line.is_empty()) {
-                    let atlas = option_atlas(line, place, radius, scale * eye, unit).unwrap();
-                    let (half, high) = (line.chars().count() as f32 * atlas.advance as f32 / 2.0, atlas.ascent as f32 * 0.4);
-                    let y = place.1 * radius;
-                    assert!(half.hypot(y.abs() + high) < radius, "{line} leaves the pupil at {scale} {eye}");
-                    assert!(y - high > below, "{line} touches the line above at {scale} {eye}");
-                    below = y + high;
+                for line in option_lines(&options) {
+                    let atlas = option_atlas(&line, radius, scale * eye, unit).unwrap();
+                    let (half, high) = (line.text.chars().count() as f32 * atlas.advance as f32 / 2.0, atlas.ascent as f32 * 0.4);
+                    let y = line.y * radius;
+                    assert!(half.hypot(y.abs() + high) < radius, "{} leaves the pupil at {scale} {eye}", line.text);
+                    assert!(y - high > below, "{} touches the line above at {scale} {eye}", line.text);
+                    below = y + if line.chosen.is_some() { atlas.height as f32 * 0.62 + 1.6 * unit } else { high };
                 }
             }
         }

@@ -207,7 +207,7 @@ pub(crate) fn key_words(app: &App, pal: &Palette, room: u16) -> Vec<Span<'static
     let little = matches!(app.page, Page::Lines { .. } | Page::Text { wide: false, .. });
     let turned = app.window_more.get() > 0 || app.window_row.get() > 0;
     let mut pairs: Vec<(&str, &str)> = if app.options {
-        vec![("type", "to filter"), ("←→", "change"), ("Esc", if app.theme_filter.is_empty() { "close" } else { "clear" })]
+        vec![("type", "to filter"), ("Tab", "select"), ("←→", "change"), ("Esc", if app.at_rate || app.theme_filter.is_empty() { "close" } else { "clear" })]
     } else if app.editing {
         vec![("type", "to filter"), ("Enter", "keep"), ("Esc", "clear")]
     } else if app.overlay && app.tile == Some(1) && !app.shown_days().is_empty() {

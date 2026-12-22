@@ -84,29 +84,11 @@ pub fn pick(requested: Option<&str>) -> Result<Theme, String> {
     match requested {
         Some("system" | "omarchy") => live().ok_or_else(|| "no Omarchy theme found".to_string()),
         Some(name) => named(name).map(|palette| Theme::fixed(name, palette)).ok_or_else(|| format!("unknown theme: {name} (rumb --themes lists them)")),
-        None => Ok(saved().and_then(|name| pick(Some(&name)).ok()).or_else(live).unwrap_or_else(|| Theme::fixed("labra", Palette::labra()))),
+        None => Ok(crate::settings::saved("theme").and_then(|name| pick(Some(&name)).ok()).or_else(live).unwrap_or_else(|| Theme::fixed("labra", Palette::labra()))),
     }
 }
 
-fn saved_file() -> Option<PathBuf> {
-    let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|dir| dir.is_absolute()).or_else(|| home().map(|home| home.join(".config")))?;
-    Some(config.join("rumb/theme"))
-}
-
-fn saved() -> Option<String> {
-    let name = std::fs::read_to_string(saved_file()?).ok()?;
-    Some(name.trim().to_string()).filter(|name| !name.is_empty())
-}
-
-pub fn save(name: &str) -> std::io::Result<()> {
-    let file = saved_file().ok_or_else(|| std::io::Error::other("HOME is not set"))?;
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::write(file, format!("{name}\n"))
-}
-
-fn home() -> Option<PathBuf> {
+pub(crate) fn home() -> Option<PathBuf> {
     std::env::var_os("HOME").filter(|home| !home.is_empty()).map(PathBuf::from)
 }
 
