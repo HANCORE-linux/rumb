@@ -105,6 +105,9 @@ struct Shell {
     /// Where the light of the lids begins and ends in a row, and where the eye is open.
     rows: Vec<(usize, usize)>,
     open: Vec<(usize, usize)>,
+    /// Where nothing of the lids is seen, and where not even their shadow falls.
+    wide: Vec<(usize, usize)>,
+    bare: Vec<(usize, usize)>,
     pixels: Vec<[u16; 6]>,
     grain: Vec<i8>,
 }
@@ -117,6 +120,19 @@ const SEEN: usize = 2;
 const SILK: usize = 3;
 const WET: usize = 4;
 const SHADE: usize = 5;
+
+/// The longest part of a row where every pixel fits.
+fn run(row: &[[u16; 6]], fits: fn(&[u16; 6]) -> bool) -> (usize, usize) {
+    let (mut longest, mut start) = ((0, 0), 0);
+    for (at, slot) in row.iter().enumerate() {
+        if !fits(slot) {
+            start = at + 1;
+        } else if at + 1 - start > longest.1 - longest.0 {
+            longest = (start, at + 1);
+        }
+    }
+    longest
+}
 
 impl Shell {
     fn key(width: u32, height: u32, scale: f32, centre: Pt) -> (u32, u32, u32, u32, u32) {
@@ -166,8 +182,10 @@ impl Shell {
             rows.push((first.min(last), last));
             open.push(row.iter().position(|slot| slot[OPEN] > 0).map_or((0, 0), |start| (start, row.iter().rposition(|slot| slot[OPEN] > 0).map_or(start, |end| end + 1))));
         }
+        let runs = |fits: fn(&[u16; 6]) -> bool| pixels.chunks(wide.max(1)).map(|row| run(row, fits)).collect();
+        let (clear, bare) = (runs(|slot| slot[OPEN] == u16::MAX && slot[SILK] == 0), runs(|slot| slot[OPEN] == u16::MAX && slot[SILK] == 0 && slot[SHADE] > FULL));
         let grain = (0..wide * (bottom - y)).map(|at| ((part(52.982_918 * part(0.067_110_56 * (x + at % wide) as f32 + 0.005_837_15 * (y + at / wide) as f32)) - 0.5) * 0.9 * 128.0) as i8).collect();
-        Shell { key: Self::key(width, height, scale, centre), x, y, width: wide, rows, open, pixels, grain }
+        Shell { key: Self::key(width, height, scale, centre), x, y, width: wide, rows, open, wide: clear, bare, pixels, grain }
     }
 
     /// Closes the plates in these areas again.
@@ -218,9 +236,16 @@ fn load(pixel: &[u8]) -> Rgb {
     [f32::from(pixel[0]), f32::from(pixel[1]), f32::from(pixel[2]), f32::from(pixel[3])]
 }
 
+/// The whole number below a finite value, which must fit.
+#[inline(always)]
+fn cut(value: f32) -> i32 {
+    debug_assert!(value.abs() < 1e9);
+    unsafe { value.to_int_unchecked() }
+}
+
 #[inline(always)]
 fn store(value: Rgb, more: f32) -> [u8; 4] {
-    let [r, g, b, _] = value.map(|channel| (channel + more) as i32 as u8);
+    let [r, g, b, _] = value.map(|channel| cut(channel + more) as u8);
     [r, g, b, u8::MAX]
 }
 
@@ -233,7 +258,7 @@ impl Tones {
 
     #[inline(always)]
     fn at(&self, light: f32) -> Rgb {
-        self.steps[(light.clamp(0.0, 1.0) * 512.0) as usize]
+        self.steps[cut(light.clamp(0.0, 1.0) * 512.0) as usize]
     }
 }
 
@@ -308,6 +333,9 @@ impl Look {
 }
 
 pub fn paint(look: &Look, pal: &Palette, width: u32, height: u32, scale: f32, centre: Pt) -> Option<Pixmap> {
+    if scale <= 0.0 || ![scale, centre.0, centre.1, look.shift.0, look.shift.1, look.turn, look.pupil, look.clock, look.dilate].iter().all(|value| value.is_finite()) {
+        return None;
+    }
     let origin = (-centre.0 / scale, -centre.1 / scale);
     let key = Shell::key(width, height, scale, centre);
     let pixmap = BALL.with_borrow_mut(|slot| {
@@ -394,110 +422,311 @@ fn layer<'a>(x: i32, y: i32, width: u32, height: u32, scale: f32, centre: Pt, pa
     Canvas::new(width, height, scale, ((x as f32 - centre.0) / scale, (y as f32 - centre.1) / scale), pal)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn compose(target: &mut Pixmap, shell: &Shell, whole: bool, changed: &[Area], works: &Pixmap, iris: &Layer, look: &Look, tones: &Tones, scale: f32, centre: Pt) {
-    const UNIT: f32 = 1.0 / 65535.0;
-    let stride = target.width() as usize * 4;
-    let round: Vec<(f32, f32)> = (0..=1024)
-        .map(|step| {
-            let round = (1.0 - step as f32 / 1024.0).max(0.0).sqrt();
-            (round.powf(1.35), 1.12 * round.powf(0.8))
-        })
-        .collect();
-    let (gear, lens) = (works.data(), iris.pixmap.data());
-    let (lens_w, lens_h) = (iris.pixmap.width() as i32, iris.pixmap.height() as i32);
-    let (dx, dy) = look.shift;
-    let glints = [(-2.28_f32, 0.20_f32, 160.0_f32, 13.0_f32, 0.60_f32), (-1.93, 0.035, 160.0, 11.0, 0.28), (0.86, 0.30, 196.0, 5.0, 0.12)];
-    let shines = |u: f32, v: f32| {
+/// How the light falls on the ball of the eye, from its middle to its edge.
+fn roundness() -> &'static [(f32, f32)] {
+    static ROUND: OnceLock<Vec<(f32, f32)>> = OnceLock::new();
+    ROUND.get_or_init(|| {
+        (0..=1024)
+            .map(|step| {
+                let round = (1.0 - step as f32 / 1024.0).max(0.0).sqrt();
+                (round.powf(1.35), 1.12 * round.powf(0.8))
+            })
+            .collect()
+    })
+}
+
+/// Direction, half the angle, radius, thickness and strength of the glints on the iris.
+const GLINTS: [(f32, f32, f32, f32, f32); 3] = [(-2.28, 0.20, 160.0, 13.0, 0.60), (-1.93, 0.035, 160.0, 11.0, 0.28), (0.86, 0.30, 196.0, 5.0, 0.12)];
+
+const UNIT: f32 = 1.0 / 65535.0;
+
+/// One picture of the eye while its layers are laid over each other.
+struct Mix<'a> {
+    shell: &'a Shell,
+    tones: &'a Tones,
+    gear: &'a [[u8; 4]],
+    lens: &'a [[u8; 4]],
+    lens_size: (i32, i32),
+    corner: (i32, i32),
+    shift: Pt,
+    round: &'a [(f32, f32)],
+    /// For every column its distance from the centre, and its squares on the iris and on the ball.
+    columns: Vec<(f32, f32, f32)>,
+    /// The share of a value of 255.
+    shares: [f32; 256],
+    /// The directions of the glints, and the square of the cosine beyond which none is seen.
+    sectors: [(f32, f32, f32); 3],
+}
+
+/// The light on two neighbours in the white, which are lit alike.
+struct Lit {
+    near: usize,
+    rgb: Rgb,
+    clear: f32,
+}
+
+/// A row of the eye: its number, its place in the picture and its distance from the centre.
+#[derive(Clone, Copy)]
+struct Row {
+    row: usize,
+    y: usize,
+    b: f32,
+    across: f32,
+}
+
+impl Mix<'_> {
+    /// Whether a glint of the iris may be here.
+    fn shines(u: f32, v: f32) -> bool {
         let far = u * u + v * v;
         (v < 0.0 && u < 40.0 && far > 142.0 * 142.0 && far < 178.0 * 178.0) || (v > 0.0 && u > 0.0 && far > 189.0 * 189.0 && far < 203.0 * 203.0)
+    }
+
+    #[inline(always)]
+    fn light(&self, still: &[u16; 6], square: f32, across: f32, limbus: f32) -> (Rgb, f32) {
+        let (lit, clear) = self.round[cut((square + across).min(1.0) * 1024.0) as usize];
+        (self.tones.at(lit * f32::from(still[LIGHT]) * UNIT * limbus + f32::from(still[WET]) * UNIT), clear)
+    }
+
+    /// Any pixel, with everything that may be there.
+    fn pixel(&self, Row { row, y, b, across }: Row, column: usize, base: &mut Lit) -> [u8; 4] {
+        let (shell, tones, (dx, dy)) = (self.shell, self.tones, self.shift);
+        let spot = row * shell.width + column;
+        let still = &shell.pixels[spot];
+        let (a, square, ball) = self.columns[column];
+        let (px, py) = ((shell.x + column) as i32 - self.corner.0, y as i32 - self.corner.1);
+        let within = px >= 0 && py >= 0 && px < self.lens_size.0 && py < self.lens_size.1;
+        if still[OPEN] == u16::MAX && still[SILK] == 0 && within {
+            let lens = self.lens[(py * self.lens_size.0 + px) as usize];
+            if lens[3] == u8::MAX && !Self::shines(a - dx * 0.62, b - dy * 0.5) {
+                if still[SHADE] > FULL {
+                    return lens;
+                }
+                return store(mingle(tones.page, load(&lens), f32::from(still[SHADE]) * UNIT), f32::from(shell.grain[spot]) / 128.0 + 0.5);
+            }
+        }
+        let open = f32::from(still[OPEN]) * UNIT;
+        let mut rgb = tones.page;
+        if still[OPEN] > 0 {
+            let v = b - dy;
+            let far = square + v * v;
+            if far > 244.0 * 244.0 {
+                let near = spot & !1;
+                if base.near != near || far < 246.0 * 246.0 {
+                    let limbus = if far < 282.0 * 282.0 { 0.10 + 0.90 * smooth((far.sqrt() - 252.0) / 30.0) } else { 1.0 };
+                    let (rgb, clear) = self.light(still, ball, across, limbus);
+                    *base = Lit { near, rgb, clear };
+                }
+                rgb = self.plate(&self.gear[spot], still, base);
+            }
+            if far < DISC * DISC && within {
+                let lens = self.lens[(py * self.lens_size.0 + px) as usize];
+                let alpha = self.shares[usize::from(lens[3])];
+                if alpha > 0.0 {
+                    let shade = f32::from(still[SHADE]) * UNIT;
+                    let flesh = load(&lens);
+                    for k in 0..4 {
+                        rgb[k] = rgb[k] * (1.0 - alpha) + flesh[k] * shade + tones.page[k] * alpha * (1.0 - shade);
+                    }
+                }
+                let (u, v) = (a - dx * 0.62, b - dy * 0.5);
+                if Self::shines(u, v) {
+                    rgb = self.glint(rgb, u, v);
+                }
+            }
+        }
+        let silk = f32::from(still[SILK]) * UNIT;
+        let grain = if still[OPEN] > 0 { f32::from(shell.grain[spot]) / 128.0 } else { 0.0 };
+        store(mingle(mingle(tones.page, rgb, open), tones.ink, silk), grain + 0.5)
+    }
+
+    /// The iris where it hides everything behind it.
+    fn flesh(&self, row: Row, columns: std::ops::Range<usize>, bare: (usize, usize), line: &mut [[u8; 4]], base: &mut Lit) {
+        let (shell, page, (dx, dy)) = (self.shell, self.tones.page, self.shift);
+        let start = row.row * shell.width;
+        let at = ((row.y as i32 - self.corner.1) * self.lens_size.0 + (shell.x + columns.start) as i32 - self.corner.0) as usize;
+        let v = row.b - dy * 0.5;
+        for (column, lens) in columns.zip(&self.lens[at..]) {
+            let u = self.columns[column].0 - dx * 0.62;
+            if lens[3] < u8::MAX {
+                line[column] = self.pixel(row, column, base);
+                continue;
+            }
+            let shines = Self::shines(u, v);
+            if !shines && (bare.0..bare.1).contains(&column) {
+                line[column] = *lens;
+                continue;
+            }
+            let shade = f32::from(shell.pixels[start + column][SHADE]) * UNIT;
+            let grain = f32::from(shell.grain[start + column]) / 128.0 + 0.5;
+            let flesh = load(lens);
+            line[column] = if shines {
+                let rgb = self.glint(std::array::from_fn(|k| flesh[k] * shade + page[k] * (1.0 - shade)), u, v);
+                store(std::array::from_fn(|k| page[k] + (rgb[k] - page[k])), grain)
+            } else {
+                store(mingle(page, flesh, shade), grain)
+            };
+        }
+    }
+
+    fn glint(&self, mut rgb: Rgb, u: f32, v: f32) -> Rgb {
+        let square = u * u + v * v;
+        if self.sectors.iter().all(|(x, y, near)| { let along = u * x + v * y; along <= 0.0 || along * along < near * square }) {
+            return rgb;
+        }
+        let (far, around) = (u.hypot(v), v.atan2(u));
+        for (at, reach, radius, thick, power) in GLINTS {
+            let beside = ((far - radius).abs() / thick - 0.30) / 0.95;
+            if beside >= 1.0 {
+                continue;
+            }
+            let glint = power * (1.0 - smooth(beside)) * (1.0 - smooth(((around - at).abs() - reach) * radius / 17.0 + 0.5));
+            rgb = mingle(rgb, self.tones.glare, glint);
+        }
+        rgb
+    }
+
+    /// The plates over the light of the white.
+    #[inline(always)]
+    fn plate(&self, gear: &[u8; 4], still: &[u16; 6], base: &Lit) -> Rgb {
+        let mut rgb = base.rgb;
+        if gear[3] > 0 {
+            let cut = self.shares[usize::from(gear[3])];
+            let seen = (base.clear * f32::from(still[SHADE]) * UNIT).min(1.0) * f32::from(still[SEEN]) * UNIT;
+            let plate = load(gear);
+            for k in 0..4 {
+                rgb[k] = rgb[k] * (1.0 - cut * seen) + plate[k] * seen;
+            }
+        }
+        rgb
+    }
+
+    /// The white beside the iris; `LIDS` where the lids and their light are over it.
+    fn white<const LIDS: bool>(&self, Row { row, b, across, .. }: Row, columns: std::ops::Range<usize>, line: &mut [[u8; 4]], base: &mut Lit) {
+        let (shell, page, ink) = (self.shell, self.tones.page, self.tones.ink);
+        let v = b - self.shift.1;
+        let start = row * shell.width;
+        let part = start + columns.start..start + columns.end;
+        let under = shell.pixels[part.clone()].iter().zip(&shell.grain[part.clone()]).zip(&self.gear[part.clone()]);
+        for (((slot, ((still, grain), gear)), (_, square, ball)), spot) in line[columns.clone()].iter_mut().zip(under).zip(&self.columns[columns]).zip(part) {
+            if base.near != spot & !1 {
+                let far = square + v * v;
+                let limbus = if far < 282.0 * 282.0 { 0.10 + 0.90 * smooth((far.sqrt() - 252.0) / 30.0) } else { 1.0 };
+                let (rgb, clear) = self.light(still, *ball, across, limbus);
+                *base = Lit { near: spot & !1, rgb, clear };
+            }
+            let rgb = self.plate(gear, still, base);
+            let rgb = if LIDS {
+                mingle(mingle(page, rgb, f32::from(still[OPEN]) * UNIT), ink, f32::from(still[SILK]) * UNIT)
+            } else {
+                std::array::from_fn(|k| page[k] + (rgb[k] - page[k]))
+            };
+            *slot = store(rgb, f32::from(*grain) / 128.0 + 0.5);
+        }
+    }
+
+    /// The columns where the iris may be seen, and where nothing but the iris is.
+    fn iris(&self, y: usize, b: f32, scale: f32, centre: f32) -> ((usize, usize), (usize, usize)) {
+        let v = b - self.shift.1;
+        let columns = |radius: f32, more: f32| {
+            let half = (radius * radius - v * v).max(0.0).sqrt() * scale + more;
+            let middle = centre + self.shift.0 * scale - self.shell.x as f32;
+            ((middle - half).max(0.0) as usize, ((middle + half).max(0.0) as usize).min(self.shell.width))
+        };
+        let py = y as i32 - self.corner.1;
+        let seen = columns(DISC, 2.0);
+        if v.abs() >= RIM - 1.0 || py < 0 || py >= self.lens_size.1 {
+            return (if v.abs() > DISC + 2.0 { (seen.0, seen.0) } else { seen }, (seen.0, seen.0));
+        }
+        let (from, to) = columns(RIM, -2.0);
+        (seen, if from < to { (from, to) } else { (seen.0, seen.0) })
+    }
+}
+
+/// The columns of a row that changed, and whether the light starts anew there. The first two
+/// areas are the iris before and now, so of the first one only what the second one leaves over
+/// is painted.
+fn strips(shell: &Shell, changed: &[Area], row: usize, from: usize, to: usize) -> impl Iterator<Item = (usize, usize, bool)> {
+    let y = shell.y + row;
+    let strip = move |area: &Area| if (area.1..area.3).contains(&y) { (from.max(area.0.saturating_sub(shell.x)), to.min(area.2.saturating_sub(shell.x)), false) } else { (0, 0, false) };
+    let (first, mut second) = (strip(&changed[0]), changed.get(1).map_or((0, 0, false), strip));
+    let (mut left, mut right) = (first, (0, 0, false));
+    if second.0 < second.1 {
+        left.1 = first.1.min(second.0);
+        right = (first.0.max(second.1 - (row * shell.width + second.1) % 2), first.1, false);
+        second.2 = first.1 > second.0 + 1;
+    }
+    [left, right, second].into_iter().chain(changed.iter().skip(2).map(strip)).filter(|strip| strip.0 < strip.1)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compose(target: &mut Pixmap, shell: &Shell, whole: bool, changed: &[Area], works: &Pixmap, iris: &Layer, look: &Look, tones: &Tones, scale: f32, centre: Pt) {
+    let stride = target.width() as usize;
+    let dx = look.shift.0;
+    let mix = Mix {
+        shell,
+        tones,
+        gear: works.data().as_chunks().0,
+        lens: iris.pixmap.data().as_chunks().0,
+        lens_size: (iris.pixmap.width() as i32, iris.pixmap.height() as i32),
+        corner: (iris.x, iris.y),
+        shift: look.shift,
+        round: roundness(),
+        columns: (0..shell.width)
+            .map(|column| {
+                let a = ((shell.x + column) as f32 + 0.5 - centre.0) / scale;
+                let (u, ball) = (a - dx, (a - dx * 0.35) / (HALF * 1.02));
+                (a, u * u, ball * ball)
+            })
+            .collect(),
+        shares: std::array::from_fn(|value| value as f32 / 255.0),
+        sectors: GLINTS.map(|(at, reach, radius, _, _)| (at.cos(), at.sin(), (reach + 8.5 / radius + 0.02).cos().powi(2))),
     };
     let draw = |first: usize, lines: &mut [u8]| {
-        let mut base = (usize::MAX, tones.page, 0.0);
-        for (offset, line) in lines.chunks_mut(stride).enumerate() {
+        let mut base = Lit { near: usize::MAX, rgb: tones.page, clear: 0.0 };
+        for (offset, line) in lines.as_chunks_mut::<4>().0.chunks_mut(stride).enumerate() {
             let row = first + offset;
             let y = shell.y + row;
             let b = (y as f32 + 0.5 - centre.1) / scale;
-            let across = (b / 430.0).powi(2);
+            let place = Row { row, y, b, across: (b / 430.0).powi(2) };
+            let line = &mut line[shell.x..shell.x + shell.width];
             let (from, to) = if whole { shell.rows[row] } else { shell.open[row] };
-            for column in changed.iter().filter(|area| (area.1..area.3).contains(&y)).flat_map(|area| from.max(area.0.saturating_sub(shell.x))..to.min(area.2.saturating_sub(shell.x))) {
-                let still = &shell.pixels[row * shell.width + column];
-                let x = shell.x + column;
-                let a = (x as f32 + 0.5 - centre.0) / scale;
-                let (px, py) = (x as i32 - iris.x, y as i32 - iris.y);
-                if still[OPEN] == u16::MAX && still[SILK] == 0 && px >= 0 && py >= 0 && px < lens_w && py < lens_h {
-                    let (u, v) = (a - dx * 0.62, b - dy * 0.5);
-                    let at = ((py * lens_w + px) * 4) as usize;
-                    if lens[at + 3] == u8::MAX && !shines(u, v) {
-                        if still[SHADE] > FULL {
-                            line[x * 4..x * 4 + 4].copy_from_slice(&lens[at..at + 4]);
-                            continue;
+            let (seen, only) = mix.iris(y, b, scale, centre.0);
+            let (open, wide, bare) = (shell.open[row], shell.wide[row], shell.bare[row]);
+            for (mut column, to, anew) in strips(shell, changed, row, from, to) {
+                if anew {
+                    base.near = usize::MAX;
+                }
+                while column < to {
+                    if (open.0..open.1).contains(&column) && !(seen.0..seen.1).contains(&column) {
+                        let end = to.min(open.1).min(if column < seen.0 { seen.0 } else { usize::MAX });
+                        if (wide.0..wide.1).contains(&column) {
+                            let end = end.min(wide.1);
+                            mix.white::<false>(place, column..end, line, &mut base);
+                            column = end;
+                        } else {
+                            let end = if column < wide.0 { end.min(wide.0) } else { end };
+                            mix.white::<true>(place, column..end, line, &mut base);
+                            column = end;
                         }
-                        let (shade, grain) = (f32::from(still[SHADE]) * UNIT, f32::from(shell.grain[row * shell.width + column]) / 128.0 + 0.5);
-                        line[x * 4..x * 4 + 4].copy_from_slice(&store(mingle(tones.page, load(&lens[at..at + 4]), shade), grain));
                         continue;
                     }
-                }
-                let open = f32::from(still[OPEN]) * UNIT;
-                let mut rgb = tones.page;
-                if still[OPEN] > 0 {
-                    let (u, v) = (a - dx, b - dy);
-                    let far = u * u + v * v;
-                    if far > 244.0 * 244.0 {
-                        let near = (row * shell.width + column) & !1;
-                        if base.0 != near || far < 246.0 * 246.0 {
-                            let ball = (a - dx * 0.35) / (HALF * 1.02);
-                            let (lit, clear) = round[((ball * ball + across).min(1.0) * 1024.0) as usize];
-                            let limbus = if far < 282.0 * 282.0 { 0.10 + 0.90 * smooth((far.sqrt() - 252.0) / 30.0) } else { 1.0 };
-                            base = (near, tones.at(lit * f32::from(still[LIGHT]) * UNIT * limbus + f32::from(still[WET]) * UNIT), clear);
-                        }
-                        let clear = base.2;
-                        rgb = base.1;
-                        let at = (row * shell.width + column) * 4;
-                        if gear[at + 3] > 0 {
-                            let cut = f32::from(gear[at + 3]) / 255.0;
-                            let seen = (clear * f32::from(still[SHADE]) * UNIT).min(1.0) * f32::from(still[SEEN]) * UNIT;
-                            let plate = load(&gear[at..at + 4]);
-                            for k in 0..4 {
-                                rgb[k] = rgb[k] * (1.0 - cut * seen) + plate[k] * seen;
-                            }
-                        }
+                    if (only.0.max(wide.0)..only.1.min(wide.1)).contains(&column) {
+                        let end = to.min(only.1).min(wide.1);
+                        mix.flesh(place, column..end, bare, line, &mut base);
+                        column = end;
+                        continue;
                     }
-                    if far < DISC * DISC && px >= 0 && py >= 0 && px < lens_w && py < lens_h {
-                        let at = ((py * lens_w + px) * 4) as usize;
-                        let alpha = f32::from(lens[at + 3]) / 255.0;
-                        if alpha > 0.0 {
-                            let shade = f32::from(still[SHADE]) * UNIT;
-                            let flesh = load(&lens[at..at + 4]);
-                            for k in 0..4 {
-                                rgb[k] = rgb[k] * (1.0 - alpha) + flesh[k] * shade + tones.page[k] * alpha * (1.0 - shade);
-                            }
-                        }
-                        let (u, v) = (a - dx * 0.62, b - dy * 0.5);
-                        if shines(u, v) {
-                            let (far, around) = (u.hypot(v), v.atan2(u));
-                            for (at, reach, radius, thick, power) in glints {
-                                let beside = ((far - radius).abs() / thick - 0.30) / 0.95;
-                                if beside >= 1.0 {
-                                    continue;
-                                }
-                                let glint = power * (1.0 - smooth(beside)) * (1.0 - smooth(((around - at).abs() - reach) * radius / 17.0 + 0.5));
-                                rgb = mingle(rgb, tones.glare, glint);
-                            }
-                        }
-                    }
+                    line[column] = mix.pixel(place, column, &mut base);
+                    column += 1;
                 }
-                let silk = f32::from(still[SILK]) * UNIT;
-                let grain = if still[OPEN] > 0 { f32::from(shell.grain[row * shell.width + column]) / 128.0 } else { 0.0 };
-                line[x * 4..x * 4 + 4].copy_from_slice(&store(mingle(mingle(tones.page, rgb, open), tones.ink, silk), grain + 0.5));
             }
         }
     };
     let rows = shell.rows.len();
     let share = rows.div_ceil(threads()).max(1);
-    let area = &mut target.data_mut()[shell.y * stride..(shell.y + rows) * stride];
+    let area = &mut target.data_mut()[shell.y * stride * 4..(shell.y + rows) * stride * 4];
     thread::scope(|scope| {
-        for (index, lines) in area.chunks_mut(share * stride).enumerate() {
+        for (index, lines) in area.chunks_mut(share * stride * 4).enumerate() {
             let draw = &draw;
             scope.spawn(move || draw(index * share, lines));
         }
@@ -613,20 +842,20 @@ fn cloud(x: f32, y: f32) -> f32 {
 const TISSUE: usize = 640;
 
 /// The tissue of the iris: folds, light and mist, once for every eye.
-fn tissue() -> &'static [[f32; 3]] {
-    static FIELD: OnceLock<Vec<[f32; 3]>> = OnceLock::new();
+fn tissue() -> &'static [Rgb] {
+    static FIELD: OnceLock<Vec<Rgb>> = OnceLock::new();
     FIELD.get_or_init(|| {
         (0..TISSUE * TISSUE)
             .map(|index| {
                 let (a, b) = ((index % TISSUE) as f32 - 320.0, (index / TISSUE) as f32 - 320.0);
                 let far = a.hypot(b);
                 if !(65.0..310.0).contains(&far) {
-                    return [0.0; 3];
+                    return [0.0; 4];
                 }
                 let fold = cloud(a / far * 3.1 + 0.7 * far / IRIS, b / far * 3.1 - 0.7 * far / IRIS);
                 let light = cloud(a / 55.0 + fold * 1.28, b / 55.0 + fold * 0.94);
                 let mist = cloud(a / 15.0 + light * 1.5, b / 15.0 + light * 1.23);
-                [23.0 * fold + 17.0 * light + 4.0 * mist, 0.5 * fold + 0.4 * light, 0.088 * light + 0.055 * mist]
+                [23.0 * fold + 17.0 * light + 4.0 * mist, 0.5 * fold + 0.4 * light, 0.088 * light + 0.055 * mist, 0.0]
             })
             .collect()
     })
@@ -724,17 +953,17 @@ fn lens(pixmap: &mut Pixmap, ic: Pt, scale: f32, pupil: f32, look: &Look, tones:
         .collect();
     let flesh = |[u, v, light, drawn, limb]: [f32; 5], far: f32| -> Rgb {
         let (u, v) = (u.clamp(0.0, 638.0), v.clamp(0.0, 638.0));
-        let (i, j) = (u as usize, v as usize);
+        let (i, j) = (cut(u) as usize, cut(v) as usize);
         let (fu, fv) = (u - i as f32, v - j as f32);
         let at = j * TISSUE + i;
-        let (p, q, r, s) = (&field[at], &field[at + 1], &field[at + TISSUE], &field[at + TISSUE + 1]);
-        let get = |k: usize| lerp(lerp(p[k], q[k], fu), lerp(r[k], s[k], fu), fv);
-        let light = (light + 0.44 * get(1)).clamp(0.13, 1.12);
-        let shell = far - drawn - 163.0 + get(0);
+        let (over, under) = (&field[at..at + 2], &field[at + TISSUE..at + TISSUE + 2]);
+        let [fold, tint, mist, _] = mingle(mingle(over[0], over[1], fu), mingle(under[0], under[1], fu), fv);
+        let light = (light + 0.44 * tint).clamp(0.13, 1.12);
+        let shell = far - drawn - 163.0 + fold;
         let ring = 1.0 / (1.0 + (shell / 15.0) * (shell / 15.0));
         let crest = 1.0 / (1.0 + (shell / 2.5) * (shell / 2.5));
-        let (glow, sheen) = rays[(far * RAYS) as usize];
-        tones.at((limb * sheen + glow + light * (0.058 + get(2) + 0.28 * ring + 0.17 * crest)).max(0.02))
+        let (glow, sheen) = rays[cut(far * RAYS) as usize];
+        tones.at((limb * sheen + glow + light * (0.058 + mist + 0.28 * ring + 0.17 * crest)).max(0.02))
     };
     let step = if scale >= 1.2 { 2 } else { 1 };
     let grid = size.div_ceil(step) + 1;
@@ -769,43 +998,63 @@ fn lens(pixmap: &mut Pixmap, ic: Pt, scale: f32, pupil: f32, look: &Look, tones:
     let dark = (pupil - 17.0).max(0.0).powi(2);
     let plain = ((pupil + 28.5).powi(2), RIM * RIM);
     let still = [(hole[0] + 0.5) as u8, (hole[1] + 0.5) as u8, (hole[2] + 0.5) as u8, 255];
+    let squares: Vec<f32> = (0..size).map(|x| ((x as f32 + 0.5 - ic.0) / scale).powi(2)).collect();
+    let middle = (ic.0.max(0.0) as usize).min(size);
+    let between = |samples: &[Rgb], at: usize, right: f32, down: f32| {
+        mingle(mingle(samples[at], samples[at + 1], right), mingle(samples[at + grid], samples[at + grid + 1], right), down)
+    };
     let draw = |first: usize, lines: &mut [u8]| {
         for (offset, line) in lines.chunks_mut(size * 4).enumerate() {
             let y = first + offset;
             let b = (y as f32 + 0.5 - ic.1) / scale;
+            let line = line.as_chunks_mut::<4>().0;
+            let within = |limit: f32| (squares[..middle].partition_point(|a| a + b * b >= limit), middle + squares[middle..].partition_point(|a| a + b * b < limit));
             let (row, down) = (y / step * grid, (y % step) as f32 / step as f32);
-            for (x, slot) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let a = (x as f32 + 0.5 - ic.0) / scale;
-                let far = a * a + b * b;
-                if far > (RIM + 10.0) * (RIM + 10.0) {
-                    continue;
-                }
-                if far < dark {
-                    *slot = still;
-                    continue;
-                }
-                if step == 1 && far > plain.0 && far < plain.1 {
-                    *slot = store(samples[row + x], 0.5);
-                    continue;
-                }
-                if far > plain.0 && far < plain.1 {
-                    let (at, right) = (row + x / step, (x % step) as f32 / step as f32);
-                    *slot = store(mingle(mingle(samples[at], samples[at + 1], right), mingle(samples[at + grid], samples[at + grid + 1], right), down), 0.5);
-                    continue;
-                }
-                let far = far.sqrt();
+            let edge = |x: usize| {
+                let far = (squares[x] + b * b).sqrt();
                 let edge = ((far - pupil) * scale + 0.5).clamp(0.0, 1.0);
                 let glow = breath * (1.0 - (far - pupil - 6.0).abs() / 22.0).max(0.0);
                 let mut rgb = hole;
                 if edge > 0.0 {
-                    let (at, right) = (row + x / step, (x % step) as f32 / step as f32);
-                    let (p, q, r, s) = (&samples[at], &samples[at + 1], &samples[at + grid], &samples[at + grid + 1]);
-                    rgb = mingle(rgb, mingle(mingle(*p, *q, right), mingle(*r, *s, right), down), edge);
+                    rgb = mingle(rgb, between(&samples, row + x / step, (x % step) as f32 / step as f32, down), edge);
                 }
                 let alpha = 1.0 - smooth((far - RIM) / 10.0);
                 let lit = mingle(rgb, tones.ink, glow);
-                *slot = store(lit.map(|channel| channel * alpha), 0.5);
-                slot[3] = (alpha * 255.0 + 0.5) as u8;
+                let mut pixel = store(lit.map(|channel| channel * alpha), 0.5);
+                pixel[3] = (alpha * 255.0 + 0.5) as u8;
+                pixel
+            };
+            let flesh = |line: &mut [[u8; 4]], (from, to): (usize, usize)| {
+                if step == 1 {
+                    for (slot, sample) in line[from..to].iter_mut().zip(&samples[row + from..]) {
+                        *slot = store(*sample, 0.5);
+                    }
+                    return;
+                }
+                let (over, under) = (&samples[row..row + grid], &samples[row + grid..row + 2 * grid]);
+                let at = |x: usize| if down > 0.0 { mingle(over[x], under[x], down) } else { over[x] };
+                for (x, slot) in (from..to).zip(&mut line[from..to]) {
+                    *slot = store(if x % 2 == 0 { at(x / 2) } else if down > 0.0 { between(&samples, row + x / 2, 0.5, down) } else { mingle(over[x / 2], over[x / 2 + 1], 0.5) }, 0.5);
+                }
+            };
+            let outer = within((RIM + 10.0) * (RIM + 10.0));
+            let rim = within(plain.1);
+            let inner = within(plain.0);
+            let dark = within(dark);
+            for x in (outer.0..rim.0.min(outer.1)).chain(rim.1.max(outer.0)..outer.1) {
+                line[x] = edge(x);
+            }
+            if inner.0 < inner.1 {
+                flesh(line, (rim.0, inner.0));
+                flesh(line, (inner.1, rim.1));
+                for x in (inner.0..dark.0.min(inner.1)).chain(dark.1.max(inner.0)..inner.1) {
+                    line[x] = edge(x);
+                }
+                if dark.0 < dark.1 {
+                    line[dark.0..dark.1].fill(still);
+                }
+            } else if rim.0 < rim.1 {
+                flesh(line, rim);
             }
         }
     };

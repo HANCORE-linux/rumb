@@ -992,7 +992,8 @@ fn gaze(plan: &Layout, app: &App, motion: &Motion, pal: &Palette, now: Instant) 
             let at = (clock + index as f32 * 2.1).rem_euclid(every) / travel;
             let phase = signal.unwrap_or_else(|| (seconds(if current == Some(*target) { since } else { left }) / 1.3).min(1.0));
             let color = tint(kind_of(*target).unwrap_or(0));
-            (*target, Wire { points: points.clone(), color, active: sight.max(carried), phase, pulse: (motion.enabled() && at < 1.0).then_some(at) })
+            let active = sight.max(carried);
+            (*target, Wire { points: points.clone(), color, active, phase: if active < 0.02 { 0.0 } else { phase }, pulse: (motion.enabled() && at < 1.0).then_some(at) })
         })
         .collect();
 

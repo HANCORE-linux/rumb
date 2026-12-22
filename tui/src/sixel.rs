@@ -1,4 +1,4 @@
-use std::fmt::Write;
+use std::io::Write;
 
 use ratatui::style::Color;
 use tiny_skia::{IntRect, Pixmap};
@@ -9,6 +9,9 @@ pub struct Encoder {
     key: [u32; 18],
     colors: Vec<[u8; 3]>,
     lookup: Vec<u16>,
+    /// The dots of every color in one band, empty between two bands.
+    bits: Vec<u8>,
+    tokens: Vec<Token>,
 }
 
 fn rgb(color: Color) -> [u8; 3] {
@@ -59,20 +62,24 @@ impl Encoder {
             add(mix(pal.page, pal.options, f64::from(step) / 10.0));
         }
         colors.truncate(256);
-        Encoder { key: key_of(pal), colors, lookup: vec![0; 1 << 18] }
+        Encoder { key: key_of(pal), colors, lookup: vec![0; 1 << 18], bits: Vec::new(), tokens: Vec::new() }
     }
 
     pub fn fits(&self, pal: &Palette) -> bool {
         self.key == key_of(pal)
     }
 
-    fn index(&mut self, r: u8, g: u8, b: u8) -> u8 {
-        let cell = (usize::from(r >> 2) << 12) | (usize::from(g >> 2) << 6) | usize::from(b >> 2);
-        let known = self.lookup[cell];
-        if known != 0 {
-            return (known - 1) as u8;
+    fn index(&mut self, cell: u32) -> u8 {
+        match self.lookup[cell as usize] {
+            0 => self.nearest(cell),
+            known => (known - 1) as u8,
         }
-        let (r, g, b) = (i32::from(r & !3) + 2, i32::from(g & !3) + 2, i32::from(b & !3) + 2);
+    }
+
+    #[cold]
+    fn nearest(&mut self, cell: u32) -> u8 {
+        let channel = |shift: u32| (((cell >> shift & 63) << 2) + 2) as i32;
+        let (r, g, b) = (channel(12), channel(6), channel(0));
         let mut best = (0usize, i32::MAX);
         for (index, [pr, pg, pb]) in self.colors.iter().enumerate() {
             let (dr, dg, db) = (r - i32::from(*pr), g - i32::from(*pg), b - i32::from(*pb));
@@ -81,25 +88,60 @@ impl Encoder {
                 best = (index, distance);
             }
         }
-        self.lookup[cell] = best.0 as u16 + 1;
+        self.lookup[cell as usize] = best.0 as u16 + 1;
         best.0 as u8
     }
 
     /// Encodes one part of the picture.
     pub fn encode(&mut self, pixmap: &Pixmap, area: IntRect) -> String {
-        let (width, height) = (area.width() as usize, area.height() as usize);
-        let mut indices = vec![0u8; width * height];
-        let lines = pixmap.data().as_chunks::<4>().0.chunks(pixmap.width() as usize).skip(area.top() as usize);
-        for (slots, line) in indices.chunks_mut(width).zip(lines) {
-            for (slot, pixel) in slots.iter_mut().zip(&line[area.left() as usize..]) {
-                *slot = self.index(pixel[0], pixel[1], pixel[2]);
+        let (width, height, left) = (area.width() as usize, area.height() as usize, area.left() as usize);
+        let stride = width + BLOCK;
+        let mut bits = std::mem::take(&mut self.bits);
+        bits.resize(256 * stride, 0);
+        let lines: Vec<&[[u8; 4]]> = pixmap.data().as_chunks::<4>().0.chunks(pixmap.width() as usize).skip(area.top() as usize).take(height).map(|line| &line[left..left + width]).collect();
+        let mut tokens = std::mem::take(&mut self.tokens);
+        tokens.extend((tokens.len()..=width).map(Token::new));
+        let mut colors = vec![0u8; width];
+        let mut cells = vec![0u32; width];
+        let mut dots = Vec::with_capacity(width * height / 2);
+        let mut present: Vec<u8> = Vec::with_capacity(64);
+        let (mut seen, mut used) = ([false; 256], [false; 256]);
+        for (band, lines) in lines.chunks(6).enumerate() {
+            if band > 0 {
+                dots.push(b'-');
+            }
+            for (row, line) in lines.iter().enumerate() {
+                for (slot, pixel) in cells.iter_mut().zip(*line) {
+                    *slot = cell(*pixel);
+                }
+                for (color, cell) in colors.iter_mut().zip(&cells) {
+                    *color = self.index(*cell);
+                }
+                for color in &colors {
+                    if !seen[usize::from(*color)] {
+                        seen[usize::from(*color)] = true;
+                        present.push(*color);
+                    }
+                }
+                for (x, color) in colors.iter().enumerate() {
+                    bits[usize::from(*color) * stride + x] |= 1 << row;
+                }
+            }
+            for (number, color) in present.drain(..).enumerate() {
+                let color = usize::from(color);
+                (seen[color], used[color]) = (false, true);
+                if number > 0 {
+                    dots.push(b'$');
+                }
+                dots.push(b'#');
+                decimal(&mut dots, color);
+                let row = &mut bits[color * stride..(color + 1) * stride];
+                runs(&mut dots, row, width, &tokens);
+                row.fill(0);
             }
         }
-        let mut used = [false; 256];
-        for index in &indices {
-            used[usize::from(*index)] = true;
-        }
-        let mut out = String::with_capacity(width * height / 2);
+        (self.bits, self.tokens) = (bits, tokens);
+        let mut out = Vec::with_capacity(dots.len() + 4096);
         let _ = write!(out, "\x1bP0;1;0q\"1;1;{width};{height}");
         for (index, [r, g, b]) in self.colors.iter().enumerate() {
             if used[index] {
@@ -107,86 +149,79 @@ impl Encoder {
                 let _ = write!(out, "#{index};2;{};{};{}", percent(*r), percent(*g), percent(*b));
             }
         }
-        let mut bits = vec![0u8; 256 * width];
-        let mut present: Vec<usize> = Vec::with_capacity(64);
-        let mut seen = [false; 256];
-        let mut spans = [(0usize, 0usize); 256];
-        for band in (0..height).step_by(6) {
-            if band > 0 {
-                out.push('-');
-            }
-            for color in present.drain(..) {
-                seen[color] = false;
-            }
-            for row in 0..6.min(height - band) {
-                let line = &indices[(band + row) * width..(band + row + 1) * width];
-                for (x, index) in line.iter().enumerate() {
-                    let color = usize::from(*index);
-                    if seen[color] {
-                        let span = &mut spans[color];
-                        span.0 = span.0.min(x);
-                        span.1 = span.1.max(x);
-                    } else {
-                        seen[color] = true;
-                        present.push(color);
-                        spans[color] = (x, x);
-                    }
-                    bits[color * width + x] |= 1 << row;
-                }
-            }
-            for (number, color) in present.iter().enumerate() {
-                if number > 0 {
-                    out.push('$');
-                }
-                out.push('#');
-                decimal(&mut out, *color);
-                let (first, last) = spans[*color];
-                let row = &mut bits[color * width..(color + 1) * width];
-                run(&mut out, first, 0);
-                let mut x = first;
-                while x <= last {
-                    let value = row[x];
-                    let mut count = 1;
-                    while x + count <= last && row[x + count] == value {
-                        count += 1;
-                    }
-                    run(&mut out, count, value);
-                    x += count;
-                }
-                row[first..=last].fill(0);
-            }
-        }
-        out.push_str("\x1b\\");
-        out
+        out.append(&mut dots);
+        out.extend_from_slice(b"\x1b\\");
+        String::from_utf8(out).unwrap_or_default()
     }
 }
 
-fn run(out: &mut String, count: usize, value: u8) {
-    let symbol = char::from(63 + value);
-    if count > 3 {
-        out.push('!');
-        decimal(out, count);
-        out.push(symbol);
-    } else {
-        for _ in 0..count {
-            out.push(symbol);
+/// The place of a color in the lookup, six bits for each channel.
+fn cell(pixel: [u8; 4]) -> u32 {
+    let pixel = u32::from_le_bytes(pixel);
+    (pixel & 0xfc) << 10 | (pixel >> 4) & 0xfc0 | (pixel >> 18) & 0x3f
+}
+
+/// So many dots are compared at once.
+const BLOCK: usize = 8;
+
+/// How a run of some length is written: what stands before its symbol, where the symbol
+/// goes and how long it is altogether.
+#[derive(Clone, Copy)]
+struct Token {
+    before: u64,
+    symbol: u64,
+    length: usize,
+}
+
+impl Token {
+    fn new(count: usize) -> Self {
+        if count <= 3 {
+            return Token { before: 0, symbol: 0x01_0101, length: count };
         }
+        let mut text = vec![b'!'];
+        decimal(&mut text, count);
+        let mut before = [0; BLOCK];
+        before[..text.len()].copy_from_slice(&text);
+        Token { before: u64::from_le_bytes(before), symbol: 1 << (8 * text.len()), length: text.len() + 1 }
     }
 }
 
-fn decimal(out: &mut String, mut value: usize) {
-    let mut digits = [0u8; 20];
-    let mut length = 0;
-    loop {
-        digits[length] = b'0' + (value % 10) as u8;
-        length += 1;
-        value /= 10;
-        if value == 0 {
+/// Writes the dots of one color up to the last one; `row` is empty for one block after `width`.
+fn runs(out: &mut Vec<u8>, row: &[u8], width: usize, tokens: &[Token]) {
+    let mut x = 0;
+    while x < width {
+        let value = u64::from(row[x]);
+        let same = value * 0x0101_0101_0101_0101;
+        let mut end = x;
+        while let Some(block) = row[end..].first_chunk() {
+            let differs = u64::from_le_bytes(*block) ^ same;
+            if differs != 0 {
+                end += differs.trailing_zeros() as usize / 8;
+                break;
+            }
+            end += BLOCK;
+        }
+        let end = end.min(width);
+        if value == 0 && end == width {
             break;
         }
+        let token = tokens[end - x];
+        let length = out.len() + token.length;
+        out.extend_from_slice(&(token.before | ((63 + value) * token.symbol)).to_le_bytes());
+        out.truncate(length);
+        x = end;
     }
-    for digit in digits[..length].iter().rev() {
-        out.push(char::from(*digit));
+}
+
+fn decimal(out: &mut Vec<u8>, value: usize) {
+    let digit = |value: usize| b'0' + (value % 10) as u8;
+    match value {
+        0..10 => out.push(digit(value)),
+        10..100 => out.extend_from_slice(&[digit(value / 10), digit(value)]),
+        100..1000 => out.extend_from_slice(&[digit(value / 100), digit(value / 10), digit(value)]),
+        _ => {
+            let _ = write!(out, "{value}");
+        }
     }
 }
 
@@ -307,7 +342,28 @@ mod tests {
         let text = encoder.encode(&pixmap, whole(&pixmap));
         let decoded = decode(&text, width, height);
         for (i, pixel) in pixmap.pixels().iter().enumerate() {
-            assert_eq!(decoded[i], encoder.index(pixel.red(), pixel.green(), pixel.blue()), "pixel {i}");
+            assert_eq!(decoded[i], encoder.index(cell([pixel.red(), pixel.green(), pixel.blue(), 255])), "pixel {i}");
+        }
+    }
+
+    #[test]
+    fn long_and_short_runs_keep_every_dot() {
+        let pal = Palette::labra();
+        let mut encoder = Encoder::new(&pal);
+        let (width, height) = (1_237usize, 12usize);
+        let mut pixmap = Pixmap::new(width as u32, height as u32).unwrap();
+        let tones = [pal.page, pal.ink, pal.alert];
+        for (i, pixel) in pixmap.pixels_mut().iter_mut().enumerate() {
+            let (x, y) = (i % width, i / width);
+            let tone = if y < 6 { usize::from(x == width - 1) } else { (x as f32).sqrt() as usize * (1 + y % 2) % 3 };
+            let [r, g, b] = rgb(tones[tone]);
+            *pixel = tiny_skia::PremultipliedColorU8::from_rgba(r, g, b, 255).unwrap();
+        }
+        let text = encoder.encode(&pixmap, whole(&pixmap));
+        assert!(text.contains("!1236"));
+        let decoded = decode(&text, width, height);
+        for (i, pixel) in pixmap.pixels().iter().enumerate() {
+            assert_eq!(decoded[i], encoder.index(cell([pixel.red(), pixel.green(), pixel.blue(), 255])), "pixel {i}");
         }
     }
 
@@ -318,7 +374,7 @@ mod tests {
             let mut encoder = Encoder::new(&pal);
             for color in [pal.page, pal.ink, pal.alert, pal.warn, pal.teal, pal.relation, pal.options, pal.eye, pal.select, pal.kpi] {
                 let [r, g, b] = rgb(color);
-                let index = encoder.index(r, g, b);
+                let index = encoder.index(cell([r, g, b, 255]));
                 let [pr, pg, pb] = encoder.colors[usize::from(index)];
                 assert!(r.abs_diff(pr) <= 3 && g.abs_diff(pg) <= 3 && b.abs_diff(pb) <= 3, "{name} {color:?}");
             }
