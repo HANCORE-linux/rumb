@@ -677,7 +677,7 @@ pub fn values(app: &App, panels: bool, columns: Vec<(usize, usize)>, held: &dyn 
     });
     let hardware = [
         ("CPU", warm(sample.load, sample.cpu_temp)),
-        ("RAM", sample.memory.map(|memory| format!("{:.1} of {} GiB", gib(memory.total - memory.free), panels::gib(gib(memory.total))))),
+        ("RAM", sample.memory.map(|memory| format!("{:.1} of {} GiB", gib(memory.used()), panels::gib(gib(memory.total))))),
         ("GPU", sample.gpu.as_ref().and_then(|gpu| warm(gpu.load, gpu.temp))),
         ("NET", sample.net.as_ref().map(|net| format!("↓ {:.1}  ↑ {:.1} MiB/s", net.down / 1_048_576.0, net.up / 1_048_576.0))),
     ];

@@ -211,16 +211,16 @@ fn ram(canvas: &mut Canvas, hardware: &Hardware, size: Pt) {
     };
     let gigs = |bytes: u64| bytes as f32 / GIB;
     let total = gigs(memory.total).max(0.001);
-    let (active, buffers, free) = (gigs(memory.total.saturating_sub(memory.available)), gigs(memory.buffers), gigs(memory.free));
-    let used = (total - free).max(active);
-    let cache = (used - active - buffers).max(0.0);
+    let (used, buffers, free) = (gigs(memory.used()), gigs(memory.buffers), gigs(memory.free));
+    let cache = (total - free - used - buffers).max(0.0);
+    let filled = used + cache + buffers;
     whole(canvas, size, "RAM", &format!("{} GiB total", gib(total)));
     canvas.left(14.0, if footed(size) { 62.0 } else { 59.0 }, 30.0, pal.ink, &format!("{used:.1} GiB"));
-    canvas.right(size.0 - 14.0, if footed(size) { 62.0 } else { 59.0 }, 21.0, pal.ink2, &format!("{free:.1} GiB free"));
+    canvas.right(size.0 - 14.0, if footed(size) { 62.0 } else { 59.0 }, 21.0, pal.ink2, &format!("{:.1} GiB available", gigs(memory.available)));
     let (bx, by, bw, bh) = plot(canvas, size);
 
     let swap = if memory.swap_total > 0 { memory.swap_used as f32 / memory.swap_total as f32 } else { 0.0 };
-    let shares = [active / total, (active + cache) / total, used / total];
+    let shares = [used / total, (used + cache) / total, filled / total];
     let full = bh > 190.0;
     if full {
         let centre = (bx + 98.0, by + bh * 0.5);
@@ -234,14 +234,14 @@ fn ram(canvas: &mut Canvas, hardware: &Hardware, size: Pt) {
             let color = [pal.ink, pal.ink2, pal.faint, pal.grid][shares.iter().filter(|share| f > **share).count()];
             canvas.line(on_circle(centre, 56.0, start + sweep * f), on_circle(centre, 72.0, start + sweep * f), color, 1.0, 4.3);
         }
-        let edge = start + sweep * shares[2];
+        let edge = start + sweep * shares[0];
         canvas.line(on_circle(centre, 52.0, edge), on_circle(centre, 78.0, edge), pal.ink, 1.0, 1.7);
         canvas.glow_dot(on_circle(centre, 78.0, edge), 2.5, pal.ink);
         canvas.arc(centre, 44.0, start, start + sweep, pal.rule, 2.0);
         if swap > 0.0 {
             canvas.arc(centre, 44.0, start, start + sweep * swap.clamp(0.02, 1.0), pal.ink2, 2.8);
         }
-        canvas.mid(centre.0, centre.1 - 7.0, 23.0, pal.ink, &format!("{:.0}%", 100.0 * shares[2]));
+        canvas.mid(centre.0, centre.1 - 7.0, 23.0, pal.ink, &format!("{:.0}%", 100.0 * shares[0]));
         canvas.mid(centre.0, centre.1 + 17.0, 11.5, pal.ink2, "used");
         canvas.mid(centre.0, centre.1 + 65.0, 11.0, pal.ink2, "RESERVE");
         canvas.line((bx + 198.0, by + 14.0), (bx + 198.0, by + bh - 14.0), pal.grid, 1.0, 1.0);
@@ -257,7 +257,7 @@ fn ram(canvas: &mut Canvas, hardware: &Hardware, size: Pt) {
     canvas.right(mx + mw, by + 13.0, 11.5, pal.ink2, &format!("64 × {cell_name}"));
     let (cw, ch) = ((mw - 4.0 * (columns - 1) as f32) / columns as f32, 19.0);
     let cells = |amount: f32| (amount / cell).round() as usize;
-    let limits = [cells(active), cells(active + cache), cells(used)];
+    let limits = [cells(used), cells(used + cache), cells(filled)];
     for index in 0..columns * rows {
         let (x, y) = (mx + (index % columns) as f32 * (cw + 4.0), my + (index / columns) as f32 * (ch + 5.0));
         match limits.iter().filter(|limit| index >= **limit).count() {
@@ -287,7 +287,7 @@ fn ram(canvas: &mut Canvas, hardware: &Hardware, size: Pt) {
     }
     let legend = if full { by + 157.0 } else { by + 13.0 };
     canvas.rect(mx, legend - 4.0, 8.0, 8.0, pal.ink);
-    canvas.left(mx + 13.0, legend, 11.5, pal.ink, &format!("active {active:.1}G"));
+    canvas.left(mx + 13.0, legend, 11.5, pal.ink, "used");
     canvas.rect(mx + 148.0, legend - 4.0, 8.0, 8.0, pal.ink2);
     canvas.left(mx + 161.0, legend, 11.5, pal.ink2, &format!("cache {:.1}G", cache + buffers));
     if memory.swap_total > 0 && (full || bh > 126.0) {
