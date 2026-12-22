@@ -550,6 +550,10 @@ pub struct App {
     pub options_used: Instant,
     pub theme_filter: String,
     pub theme: String,
+    /// The options are at the rate of the eye, not at the theme.
+    pub at_rate: bool,
+    /// The most frames per second, as chosen in the options.
+    pub rate: u32,
     pub tile: Option<usize>,
     pub day: Option<usize>,
     pub last_tile: usize,
@@ -623,6 +627,8 @@ impl App {
             options_used: now,
             theme_filter: String::new(),
             theme: String::new(),
+            at_rate: false,
+            rate: 60,
             tile: None,
             day: None,
             last_tile: 0,
@@ -1148,7 +1154,13 @@ impl App {
         self.options_from = (self.dilation(now), Some(now));
         self.options = !self.options;
         self.options_used = now;
+        self.at_rate = false;
         self.theme_filter.clear();
+    }
+
+    /// The frames per second right now: a battery and a page without the eye get at most 30.
+    pub fn frame_rate(&self) -> u32 {
+        if self.page == Page::Eye && !self.hardware.now.battery { self.rate } else { self.rate.min(30) }
     }
 
     /// Closes the options when nobody chooses anything.

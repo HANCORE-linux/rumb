@@ -624,7 +624,7 @@ impl Motion {
         } else if !idle && self.pupil < 0.004 {
             self.pupil = 0.0;
         }
-        if !idle {
+        if !idle || app.options {
             self.next_look = None;
         } else if now >= *self.next_look.get_or_insert(now + ms(3000)) {
             self.looks = self.looks.wrapping_add(1);

@@ -147,8 +147,12 @@ Export a Markdown report to
 .B esc
 Close or clear.
 With nothing open, show the options in the pupil:
+.B tab
+moves between the theme and the eye,
 .BR left " and " right
-change the theme at once, and rumb remembers it for the next start.
+change the value at once, and rumb remembers it for the next start.
+The eye runs at 60, 30 or 15 frames per second; fewer need less of the processor.
+On battery it runs at 30 at most.
 Typing keeps the themes whose names contain the text and takes the first of
 them;
 .B esc
@@ -207,6 +211,9 @@ When set and not empty, print the plain text report.
 The theme chosen in the options
 .RI ( $XDG_CONFIG_HOME/rumb/theme
 when that is set).
+.TP
+.I ~/.config/rumb/fps
+The frames per second chosen in the options: 60, 30 or 15.
 .TP
 .I ~/.local/state/omarchy/current/theme/colors.toml
 The current Omarchy theme
