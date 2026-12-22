@@ -60,10 +60,11 @@ and the eye glances around the page now and then.
 After the scan rumb keeps following the pacman log and the journal,
 and checks again when a package transaction completes.
 .PP
-The dashboard needs a terminal of at least 150x44.
+The dashboard needs a terminal of at least 80x24.
 A smaller terminal shows the size it needs until the window is large enough.
 A terminal that cannot show pictures, such as Alacritty,
-shows a note in place of the eye.
+gets the page in characters: the tiles, the hardware load, the lists and the windows,
+without the eye and its options.
 When output is not a terminal or
 .B NO_COLOR
 is set,
@@ -114,17 +115,14 @@ Print a short help.
 .SH KEYS
 .TP
 .B 1\(en5
-Show or hide the instruments, the subsystems with the eye, the updates, the problems and the live events.
-When the updates panel is large enough, 3 switches it between the map, the rows and hidden.
-The map shows every pending update by risk and subsystem,
-with the dependencies of the selected update.
+Show or hide the instruments, the eye with the hardware, the updates, the problems and the live events.
 .TP
 .BR tab ", " shift+tab
-Move the focus to the next or previous of the instruments, the subsystems and the lists.
+Move the focus to the next or previous of the instruments, the hardware and the lists.
 The arrow keys never leave the focused panel.
 .TP
 .BR left ", " right
-Select an instrument or a part of the subsystems.
+Select an instrument or a part of the hardware: processor, memory, graphics card or network.
 .TP
 .BR up ", " down ", " PgUp ", " PgDn ", " Home ", " End
 Select a row of the focused list.
@@ -148,13 +146,14 @@ Export a Markdown report to
 .TP
 .B esc
 Close or clear.
-With nothing open, show the options in the eye:
+With nothing open, show the options in the pupil:
 .BR left " and " right
 change the theme at once, and rumb remembers it for the next start.
 Typing keeps the themes whose names contain the text and takes the first of
 them;
 .B esc
 clears the text before it closes the options.
+Without a key for 10 seconds they close by themselves.
 .TP
 .B r
 Scan again.

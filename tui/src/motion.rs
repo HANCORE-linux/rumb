@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::app::{App, Pane, Subsystem};
+use crate::eye::{Hatch, plate_at};
 use crate::source::Event;
 
 const TYPE: Duration = Duration::from_millis(30);
@@ -17,10 +18,7 @@ const IDLE: Duration = Duration::from_secs(8);
 const REST: Duration = Duration::from_secs(4);
 const BACKLOG: Duration = Duration::from_secs(12);
 const LINES: usize = 14;
-const WAVE: Duration = Duration::from_millis(150);
-const FAINT: Duration = Duration::from_millis(300);
-const REVEAL: f32 = 1.5;
-const GLOW: f32 = 4.0;
+const PLATE: Duration = Duration::from_millis(3400);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Target {
@@ -107,6 +105,7 @@ struct Turn {
 
 pub struct Motion {
     enabled: bool,
+    born: Instant,
     cursor: Instant,
     open: Option<usize>,
     lines: Vec<Line>,
@@ -114,8 +113,6 @@ pub struct Motion {
     sequence: u64,
     comets: Vec<Comet>,
     holds: Vec<(Target, Instant)>,
-    glows: Vec<(u8, Instant, u8)>,
-    flashes: Vec<(u8, Instant, u8)>,
     last_activity: Instant,
     omarchy: bool,
     attention: Option<(Instant, Target)>,
@@ -137,13 +134,9 @@ pub struct Motion {
     shown_select: [Option<usize>; 3],
     gaze: Cell<Option<Spring>>,
     sight: Cell<Option<Sight>>,
-    arrived: std::collections::HashMap<String, Instant>,
-    picked: Option<String>,
-    picked_at: Option<Instant>,
-    deps_at: Option<Instant>,
-    anatomy_seen: Option<Instant>,
-    glances: u32,
-    glow_at: Option<Instant>,
+    plates: Vec<(Hatch, Instant)>,
+    next_plates: Option<Instant>,
+    openings: u32,
 }
 
 fn ease(x: f32) -> f32 {
@@ -237,6 +230,7 @@ impl Motion {
         let empty: Arc<Vec<char>> = Arc::new(Vec::new());
         Motion {
             enabled,
+            born: now,
             cursor: now,
             open: None,
             lines: Vec::new(),
@@ -244,8 +238,6 @@ impl Motion {
             sequence: 0,
             comets: Vec::new(),
             holds: Vec::new(),
-            glows: Vec::new(),
-            flashes: Vec::new(),
             last_activity: now,
             omarchy: false,
             attention: None,
@@ -267,14 +259,15 @@ impl Motion {
             shown_select: [None; 3],
             gaze: Cell::new(None),
             sight: Cell::new(None),
-            arrived: std::collections::HashMap::new(),
-            picked: None,
-            picked_at: None,
-            deps_at: None,
-            anatomy_seen: None,
-            glances: 0,
-            glow_at: None,
+            plates: Vec::new(),
+            next_plates: None,
+            openings: 0,
         }
+    }
+
+    /// Seconds since the start, for everything that moves on its own.
+    pub fn seconds(&self, now: Instant) -> f32 {
+        if self.enabled { (now.saturating_duration_since(self.born).as_secs_f64() % 26_000.0) as f32 } else { 0.0 }
     }
 
     pub fn enabled(&self) -> bool {
@@ -372,19 +365,14 @@ impl Motion {
                 let result = match label.as_str() {
                     "reading the running kernel" => {
                         self.send(base, Target::Part(0), 0, 360, false);
-                        self.glows.push((0, base + ms(360), 0));
                         self.send(base + ms(360), Target::Edge(0), 0, 420, false);
                         self.receive(base + ms(780), Target::Edge(0), 0, 420);
-                        self.flashes.push((0, base + ms(990), 0));
-                        self.glows.push((0, base + ms(1200), 0));
                         self.receive(base + ms(1200), Target::Part(0), 0, 360);
                         base + ms(1600)
                     }
                     "reading the loaded nvidia module" | "reading the running Hyprland" => {
                         let part = if label == "reading the loaded nvidia module" { 1 } else { 2 };
                         self.receive(base, Target::Edge(part), 0, 420);
-                        self.flashes.push((part, base + ms(210), 0));
-                        self.glows.push((part, base + ms(420), 0));
                         self.receive(base + ms(420), Target::Part(part), 0, 360);
                         base + ms(820)
                     }
@@ -440,8 +428,6 @@ impl Motion {
         }
         let base = self.free(now);
         self.receive(base, Target::Edge(part), kind, 520);
-        self.flashes.push((part, base + ms(260), kind));
-        self.glows.push((part, base + ms(520), kind));
         self.receive(base + ms(520), Target::Part(part), kind, 380);
         let start = base + ms(900);
         let result = start + LIVE_TYPE * head.chars().count() as u32;
@@ -465,8 +451,7 @@ impl Motion {
                 }
                 for (part, count) in high.iter().enumerate() {
                     let kind = if *count > 0 { 2 } else { 0 };
-                    let reach = self.send(at, Target::Part(part as u8), kind, 420, false);
-                    self.glows.push((part as u8, reach, kind));
+                    self.send(at, Target::Part(part as u8), kind, 420, false);
                 }
                 Some((0, arrival))
             }
@@ -484,8 +469,7 @@ impl Motion {
                     hit[part] = true;
                 }
                 for part in (0..7).filter(|part| hit[*part]) {
-                    let reach = self.send(at, Target::Part(part as u8), 1, 420, false);
-                    self.glows.push((part as u8, reach, 1));
+                    self.send(at, Target::Part(part as u8), 1, 420, false);
                 }
                 Some((1, arrival))
             }
@@ -577,7 +561,6 @@ impl Motion {
         if !self.enabled {
             return;
         }
-        self.track_map(app, now);
         self.fire_select(app, now);
         if self.acts.iter().any(|(at, _, _)| *at <= now) {
             self.acts.sort_by_key(|(at, sequence, _)| (*at, *sequence));
@@ -635,15 +618,10 @@ impl Motion {
             if !targets.is_empty() {
                 let target = targets[(chance(seed) * targets.len() as f32) as usize % targets.len()];
                 self.attention = Some((now, target));
-                if target == Target::List(Pane::Updates.index() as u8) && app.updates_map {
-                    self.glances = self.glances.wrapping_add(1);
-                    if app.visible[1] || self.glances.is_multiple_of(3) {
-                        self.glow_at = Some(now);
-                    }
-                }
             }
             self.next_look = Some(now + ms(2600 + (chance(seed + 1) * 1000.0) as u64));
         }
+        self.open_plates(now);
         self.clock += dt * (2.5 + 6.0 * self.level);
         while now >= self.turn.start + self.turn.length + self.turn.hold {
             let begin = self.turn.start + self.turn.length + self.turn.hold;
@@ -664,8 +642,6 @@ impl Motion {
         self.angle = self.turn.from + (self.turn.to - self.turn.from) * x * x * x * (x * (x * 6.0 - 15.0) + 10.0);
         self.comets.retain(|comet| comet.end() + LOOK > now || comet.start > now);
         self.holds.retain(|(_, release)| *release > now);
-        self.glows.retain(|(_, at, _)| *at > now || now.saturating_duration_since(*at) < Duration::from_secs(4));
-        self.flashes.retain(|(_, at, _)| *at > now || now.saturating_duration_since(*at) < Duration::from_secs(3));
         if self.lines.len() > LINES * 2 {
             let excess = self.lines.len() - LINES;
             let ready = self.lines.iter().take(excess).all(|line| line.result.is_some_and(|result| result <= now));
@@ -676,6 +652,41 @@ impl Motion {
                 }
             }
         }
+    }
+
+    /// Now and then one, two or three plates of the white open, where the eye leaves the most of it free.
+    fn open_plates(&mut self, now: Instant) {
+        self.plates.retain(|(_, start)| now < *start + PLATE);
+        if now < *self.next_plates.get_or_insert(now + ms(2500)) {
+            return;
+        }
+        self.openings = self.openings.wrapping_add(1);
+        let seed = self.openings.wrapping_mul(29);
+        let sway = self.gaze.get().map_or(0.0, |(_, position, _)| position.0);
+        let count = 1 + (chance(seed) * 3.0) as u32;
+        for k in 0..count.min(3) {
+            let key = seed.wrapping_add(7 * k + 3);
+            let ring = [0usize, 1, 1, 2][(chance(key) * 4.0) as usize % 4];
+            let side = if sway.abs() > 0.15 && k < 2 { -sway.signum() } else if chance(key + 1) < 0.5 { -1.0 } else { 1.0 };
+            let place = side * 0.25 + (chance(key + 2) - 0.5) * [0.17, 0.12, 0.05][ring];
+            let hatch = Hatch { ring, index: plate_at(ring, place, self.angle), open: 0.0, seed: key };
+            if !self.plates.iter().any(|(other, _)| other.ring == hatch.ring && other.index == hatch.index) {
+                self.plates.push((hatch, now + ms((k as f32 * (180.0 + 400.0 * chance(key + 3))) as u64)));
+            }
+        }
+        self.next_plates = Some(now + PLATE + ms(400 + (chance(seed + 1) * 2200.0) as u64));
+    }
+
+    pub fn hatches(&self, now: Instant) -> Vec<Hatch> {
+        let shut = PLATE.as_secs_f32();
+        self.plates
+            .iter()
+            .filter(|(_, start)| now >= *start)
+            .map(|(hatch, start)| {
+                let age = now.saturating_duration_since(*start).as_secs_f32();
+                Hatch { open: ease(age / 0.7) * (1.0 - ease((age - shut + 0.8) / 0.8)), ..*hatch }
+            })
+            .collect()
     }
 
     fn resting(&self, now: Instant) -> bool {
@@ -700,27 +711,6 @@ impl Motion {
 
     pub fn held(&self, target: Target, now: Instant) -> bool {
         self.enabled && self.holds.iter().any(|(held, release)| *held == target && now < *release)
-    }
-
-    fn decay(list: &[(u8, Instant, u8)], part: u8, now: Instant, tau: f32) -> (u8, f32) {
-        let mut best = (0u8, 0.0f32);
-        for (who, at, kind) in list {
-            if *who == part && now >= *at {
-                let strength = (-now.saturating_duration_since(*at).as_secs_f32() * 1000.0 / tau).exp();
-                if strength > best.1 {
-                    best = (*kind, strength);
-                }
-            }
-        }
-        best
-    }
-
-    pub fn glow(&self, part: u8, now: Instant) -> (u8, f32) {
-        Self::decay(&self.glows, part, now, 520.0)
-    }
-
-    pub fn flash(&self, part: u8, now: Instant) -> (u8, f32) {
-        Self::decay(&self.flashes, part, now, 380.0)
     }
 
     pub fn look(&self, now: Instant) -> Option<Target> {
@@ -818,53 +808,6 @@ impl Motion {
         Some(Rain { clock: self.clock, level: self.level, text: self.feed.1.clone(), before: self.before.1.clone(), feed: self.feed.0, previous: self.before.0, switch: self.switch, tint, pupil: self.pupil })
     }
 
-    fn track_map(&mut self, app: &App, now: Instant) {
-        for update in &app.updates {
-            let wave = match update.risk.as_str() {
-                "high" => 0,
-                "medium" => 1,
-                _ => 2,
-            };
-            self.arrived.entry(update.name.clone()).or_insert(now + WAVE * wave);
-        }
-        if app.anatomy_at != self.anatomy_seen {
-            self.anatomy_seen = app.anatomy_at;
-            self.deps_at = Some(now);
-        }
-        let updates = app.visible_updates();
-        let current = updates.get(app.lists[0].selected.min(updates.len().saturating_sub(1))).map(|update| update.name.clone());
-        if current != self.picked {
-            if self.picked.is_some() && current.is_some() {
-                self.picked_at = Some(now);
-            }
-            self.picked = current;
-        }
-    }
-
-    pub fn map_dot(&self, name: &str, now: Instant) -> u8 {
-        match self.arrived.get(name) {
-            Some(at) if now < *at => 0,
-            Some(at) if now < *at + FAINT => 1,
-            None if self.enabled => 0,
-            _ => 2,
-        }
-    }
-
-    pub fn map_reveal(&self, now: Instant) -> Option<f32> {
-        let start = [self.picked_at, self.deps_at].into_iter().flatten().max()?;
-        let elapsed = now.saturating_duration_since(start).as_secs_f32();
-        (elapsed < REVEAL).then_some(elapsed)
-    }
-
-    pub fn map_glow(&self, now: Instant) -> Option<f32> {
-        let elapsed = now.saturating_duration_since(self.glow_at?).as_secs_f32();
-        (elapsed < GLOW).then_some(elapsed)
-    }
-
-    fn map_moving(&self, now: Instant) -> bool {
-        self.arrived.values().any(|at| now < *at + FAINT) || self.map_reveal(now).is_some() || self.map_glow(now).is_some()
-    }
-
     pub fn moving(&self, now: Instant) -> bool {
         if !self.enabled {
             return false;
@@ -873,13 +816,11 @@ impl Motion {
             || self.acts.iter().any(|(at, _, _)| *at <= now + ms(40))
             || self.pending_select.is_some()
             || self.comets.iter().any(|comet| now <= comet.end() + LOOK)
-            || self.glows.iter().chain(&self.flashes).any(|(_, at, _)| now < *at + Duration::from_millis(1600))
             || self.typing(now)
             || self.lines.last().is_some_and(|line| now.saturating_duration_since(line.start) < ms(400))
             || (now < self.turn.start + self.turn.length && (self.turn.to - self.turn.from).abs() > 1e-4)
             || self.gaze_moving(now)
             || self.sight_moving(now)
-            || self.map_moving(now)
     }
 
     pub fn wake(&self, now: Instant) -> Option<Duration> {

@@ -56,12 +56,13 @@ The look of rumb is the maintainer's. **Design changes are not allowed, only pro
 - Every text on screen is data, a legend or a key hint. No filler.
 - A value that is not known yet stays empty. No guessed or placeholder values.
 - Each fact appears once per screen. A detail window adds information instead of repeating what is visible.
-- Colour is a signal only: red means act, yellow means look, green (the theme's color2) means ok and, in the update map, "belongs to the selected update", the theme accent (pink in Labra) means problem. The open options fill the pupil with the theme's color9. Everything else is neutral ink.
+- Colour is a signal only: red means act, yellow means look, green (the theme's color2) means ok and, in the dependencies of the selected update, "in this update", the theme accent (pink in Labra) means problem. The open options fill the pupil with the theme's color9. Everything else is neutral ink.
 - Text stays readable: at least 4.5:1 contrast in every bundled palette (tested in `tui/src/theme.rs`).
 - UI text is English and every term is accurate: units, plurals, full numbers as `1,915`, dates as `MM-DD HH:MM`.
 - Colours come from the current Omarchy theme, with Labra as the fallback.
 - The eye stays calm: it glances at a selection and looks back; it does not stare. While the feed is quiet, the code keeps running in the white of the eye and in the pupil, the iris keeps turning a little, and the eye glances at a part of the page now and then.
-- The update map moves only on events: new updates appear ring by ring, faint first; the names of a new selection come in from the ports; when the eye glances at the update list while the feed is quiet, the names light up once. Nothing in the map moves at rest.
+- The page in characters, for terminals without pictures, shows the same facts in the same places and moves only when a value changes.
+- The rings, the update map and the framed windows of 0.1 are gone; do not bring them back.
 
 ## Code
 

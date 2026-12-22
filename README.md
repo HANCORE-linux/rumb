@@ -7,7 +7,7 @@
 
 <p align="center">Track software health. Spot trouble early.</p>
 
-<p align="center">A terminal dashboard for Arch Linux and Omarchy: what the next update brings, and what is already failing. It only reads and never asks for root.</p>
+<p align="center">A terminal dashboard for Arch Linux and Omarchy: what the next update brings, what is already failing, and how busy the machine is. It only reads and never asks for root.</p>
 
 <p align="center">
   <img src="docs/scan.gif" alt="The eye glances from tile to tile while the scan runs" width="100%">
@@ -37,17 +37,19 @@ Run `rumb`. The manual is `man rumb`.
 
 ## Terminals
 
-rumb draws the eye, the icons and the graphs as images.
+rumb draws its page as images.
 
 - foot, kitty and Ghostty are supported.
-- Alacritty cannot show images, so the eye and the icons stay empty. It is not supported.
+- A terminal that cannot show images, such as Alacritty, gets the page in characters: the tiles, the hardware load, the lists and the windows, without the eye.
 - Other terminals are untested.
+
+The window needs at least 80×24 characters. The eye appears from about 150×44, depending on the font; a smaller window shows the values as lines and one list at a time.
 
 ## Themes
 
 rumb takes its colours from the current Omarchy theme and follows it when it changes. Without Omarchy it uses Labra.
 
-- Press `Esc` with nothing open to show the options in the eye. `←` and `→` change the theme at once, typing keeps the themes whose names contain the text, and rumb remembers the choice for the next start.
+- Press `Esc` with nothing open to show the options in the pupil. `←` and `→` change the theme at once, typing keeps the themes whose names contain the text, and rumb remembers the choice for the next start.
 - `rumb --theme <name>` or `RUMB_THEME=<name> rumb` starts with another theme. `rumb --themes` lists the names.
 - On Omarchy, `system` goes back to the current Omarchy theme.
 

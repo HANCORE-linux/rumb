@@ -2,7 +2,7 @@ use ratatui::style::Color;
 
 /// Paper and ink, after the scientific-dashboard look: monochrome with a
 /// single teal signal.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Palette {
     pub page: Color,
     pub panel: Color,

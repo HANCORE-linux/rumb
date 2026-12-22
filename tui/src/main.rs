@@ -1,18 +1,25 @@
 mod app;
+mod canvas;
 mod export;
+mod eye;
+mod hardware;
 mod ink;
 mod motion;
 mod page;
+mod plain;
+mod panels;
 mod palette;
 mod pictures;
 mod sixel;
 mod source;
+mod stage;
 mod theme;
+mod tiles;
 
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -21,7 +28,7 @@ use ratatui::crossterm::event::{self, Event as TermEvent, KeyCode, KeyEvent, Key
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 
-use app::{App, Pane};
+use app::{App, Page, Pane};
 use motion::Motion;
 use source::{Msg, Scan};
 use theme::Theme;
@@ -65,19 +72,20 @@ Usage: rumb [--demo] [--no-anim] [--theme <name>] [--since <time>] [--no-aur]
   --since <time>  Passed on to rumb-scan
   --no-aur        Passed on to rumb-scan
 
-Keys: 1-5 show or hide the instruments, subsystems, updates, problems and
-live events; tab and shift+tab move the focus between the instruments, the
-subsystems and the lists; left/right selects an instrument or a part; up/down,
-PgUp/PgDn and Home/End select a row; enter opens the selection; / filters the
-focused list; j shows the journal of the selected problem; c copies the text
-of the open window; e exports a Markdown report to ~/rumb-exports; esc closes
-or clears, and with nothing open shows the options in the eye, where left/right
-change the theme that rumb remembers and typing filters the themes; r rescans;
-q quits.
+Keys: 1-5 show or hide the instruments, the eye with the hardware, the updates,
+the problems and the live events; tab and shift+tab move the focus between the
+instruments, the hardware and the lists; left/right selects an instrument or a
+part of the hardware; up/down, PgUp/PgDn and Home/End select a row; enter opens
+the selection; / filters the focused list; j shows the journal of the selected
+problem; c copies the text of the open window; e exports a Markdown report to
+~/rumb-exports; esc closes or clears, and with nothing open shows the options in
+the eye, where left/right change the theme that rumb remembers and typing
+filters the themes; r rescans; q quits.
 
-The dashboard needs a terminal of at least 150x44; a smaller one shows the
-size it needs. Without a terminal (or with NO_COLOR set) rumb prints the plain
-text report instead.";
+The dashboard needs a terminal of at least 80x24; a smaller one shows the size
+it needs. A terminal that cannot show pictures gets the page in characters,
+without the eye and its options. Without a terminal (or with NO_COLOR set) rumb
+prints the plain text report instead.";
 
 struct Options {
     demo: bool,
@@ -114,7 +122,16 @@ fn parse_args() -> Result<Options, String> {
     Ok(options)
 }
 
+/// The pictures are painted by short-lived threads; one shared pool of memory keeps them small.
+fn share_memory() {
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 1);
+    }
+}
+
 fn main() -> ExitCode {
+    share_memory();
     let options = match parse_args() {
         Ok(options) => options,
         Err(message) => {
@@ -209,6 +226,7 @@ fn on_key(app: &mut App, key: KeyEvent, page: [usize; 3], now: Instant) -> Actio
         return Action::Quit;
     }
     if app.options {
+        app.options_used = now;
         match key.code {
             KeyCode::Left => return Action::Theme(false),
             KeyCode::Right => return Action::Theme(true),
@@ -251,7 +269,7 @@ fn on_key(app: &mut App, key: KeyEvent, page: [usize; 3], now: Instant) -> Actio
             KeyCode::Char('c') if app.overlay => return Action::Copy,
             KeyCode::Char('r') if app.finished_at.is_some() => return Action::Rescan,
             KeyCode::Esc if app.overlay => app.overlay = false,
-            KeyCode::Esc if app.eye_shown() => app.toggle_options(now),
+            KeyCode::Esc if app.options_fit() => app.toggle_options(now),
             KeyCode::Left => app.move_tile(false),
             KeyCode::Right => app.move_tile(true),
             KeyCode::Tab => app.cycle_focus(true),
@@ -260,12 +278,14 @@ fn on_key(app: &mut App, key: KeyEvent, page: [usize; 3], now: Instant) -> Actio
             KeyCode::Enter if app.overlay && app.tile == Some(3) && app.omarchy_link().is_some() => return Action::CopyLink,
             KeyCode::Up if app.overlay && app.tile == Some(1) => app.move_day(false),
             KeyCode::Down if app.overlay && app.tile == Some(1) => app.move_day(true),
+            KeyCode::PageUp | KeyCode::Up if app.overlay => app.scroll_window(false),
+            KeyCode::PageDown | KeyCode::Down if app.overlay => app.scroll_window(true),
             KeyCode::Enter => {
                 app.overlay = true;
                 app.day = None;
             }
             KeyCode::Char(digit @ '1'..='5') => {
-                app.press_panel(digit as usize - '1' as usize);
+                app.toggle(digit as usize - '1' as usize);
                 app.overlay = false;
             }
             _ => {}
@@ -279,14 +299,16 @@ fn on_key(app: &mut App, key: KeyEvent, page: [usize; 3], now: Instant) -> Actio
             KeyCode::Char('c') if app.overlay => return Action::Copy,
             KeyCode::Char('r') if app.finished_at.is_some() => return Action::Rescan,
             KeyCode::Esc if app.overlay => app.overlay = false,
-            KeyCode::Esc if app.eye_shown() => app.toggle_options(now),
+            KeyCode::Esc if app.options_fit() => app.toggle_options(now),
             KeyCode::Left => app.move_part(false),
             KeyCode::Right => app.move_part(true),
             KeyCode::Tab => app.cycle_focus(true),
             KeyCode::BackTab => app.cycle_focus(false),
+            KeyCode::PageUp | KeyCode::Up if app.overlay => app.scroll_window(false),
+            KeyCode::PageDown | KeyCode::Down if app.overlay => app.scroll_window(true),
             KeyCode::Enter => app.overlay = true,
             KeyCode::Char(digit @ '1'..='5') => {
-                app.press_panel(digit as usize - '1' as usize);
+                app.toggle(digit as usize - '1' as usize);
                 app.overlay = false;
             }
             _ => {}
@@ -306,16 +328,17 @@ fn on_key(app: &mut App, key: KeyEvent, page: [usize; 3], now: Instant) -> Actio
             app.lists[list].filter.clear();
             app.select(focus, 0);
         }
-        KeyCode::Esc if app.eye_shown() => app.toggle_options(now),
+        KeyCode::Esc if app.options_fit() => app.toggle_options(now),
         KeyCode::Tab => app.cycle_focus(true),
         KeyCode::BackTab => app.cycle_focus(false),
         KeyCode::Char(digit @ '1'..='5') => {
-            app.press_panel(digit as usize - '1' as usize);
+            app.toggle(digit as usize - '1' as usize);
             app.overlay = false;
         }
         KeyCode::Down => app.select(focus, selected + 1),
         KeyCode::Up => app.select(focus, selected - 1),
-        KeyCode::PageDown | KeyCode::PageUp if focus == Pane::Updates && app.updates_map && app.map_fits => {}
+        KeyCode::PageDown if app.overlay => app.scroll_window(true),
+        KeyCode::PageUp if app.overlay => app.scroll_window(false),
         KeyCode::PageDown => app.select(focus, selected + step),
         KeyCode::PageUp => app.select(focus, selected - step),
         KeyCode::Home => app.select(focus, 0),
@@ -376,14 +399,20 @@ fn tilde(path: &std::path::Path) -> String {
 
 fn run(terminal: &mut DefaultTerminal, options: &Options, script: Option<PathBuf>, theme: &mut Theme, pictures: &mut Option<pictures::Pictures>) -> io::Result<bool> {
     let (mut child, mut rx) = start_source(options, script.as_ref())?;
-    let mut app = App::new(options.demo, !options.no_anim, Instant::now());
+    let animate = !options.no_anim && pictures.is_some();
+    let mut app = App::new(options.demo, animate, Instant::now());
     app.pictures = pictures.is_some();
     app.theme.clone_from(&theme.name);
-    let mut motion = Motion::new(!options.no_anim, Instant::now());
+    let mut motion = Motion::new(animate, Instant::now());
+    let programs = std::sync::Arc::new(AtomicBool::new(false));
+    let samples = hardware::watch(options.demo, programs.clone());
+    if options.demo {
+        app.hardware = std::sync::Arc::new(hardware::Hardware::demo());
+    }
     let mut source_open = true;
     let mut rows = [10; 3];
-    let mut map_fits = false;
     let mut last_frame = Instant::now();
+    let mut next_frame = last_frame;
     let (copy_done, copies) = std::sync::mpsc::channel();
     let mut copying = 0;
 
@@ -419,6 +448,10 @@ fn run(terminal: &mut DefaultTerminal, options: &Options, script: Option<PathBuf
                 }
             }
         }
+        while let Ok(sample) = samples.try_recv() {
+            std::sync::Arc::make_mut(&mut app.hardware).push(sample);
+            app.hardware_at = Some(Instant::now());
+        }
         while let Ok((copied, result)) = copies.try_recv() {
             copying -= 1;
             app.status = Some(match result {
@@ -428,27 +461,36 @@ fn run(terminal: &mut DefaultTerminal, options: &Options, script: Option<PathBuf
         }
 
         theme.refresh(now);
+        app.leave_options(now);
         motion.step(&mut app, now, now.saturating_duration_since(last_frame).as_secs_f32());
         last_frame = now;
-        let size = terminal.size()?;
-        app.fit_page(page::fits(&app, size.width, size.height));
+        if let (Some(pictures), Ok(window)) = (pictures.as_mut(), ratatui::crossterm::terminal::window_size())
+            && pictures.follow(&window)
+        {
+            terminal.clear()?;
+        }
         let cell = pictures.as_ref().map_or((10, 21), pictures::Pictures::cell);
+        let size = terminal.size()?;
+        app.fit_page(page::page_for(&app, size.width, size.height, cell));
+        programs.store(app.overlay && app.part.is_some_and(|part| stage::panel_of(part as u8) == 1), Ordering::Relaxed);
         execute!(io::stdout(), BeginSynchronizedUpdate)?;
         let drawn = terminal.draw(|frame| {
             let scene = page::draw(frame, &app, &motion, &theme.palette, now, cell);
             rows = scene.rows;
-            map_fits = scene.map_fits;
             if let Some(pictures) = pictures.as_mut() {
                 let pal = theme.palette;
-                pictures.draw(frame, scene, &pal, theme.generation, now, |picture| Box::new(move |width, height, cell_height| page::paint(&picture, &pal, width, height, cell_height)));
+                pictures.draw(frame, scene, &pal, theme.generation, now, |picture| Box::new(move |width, height, cell_height| stage::paint(&picture, &pal, width, height, cell_height)));
             }
         });
         execute!(io::stdout(), EndSynchronizedUpdate)?;
         drawn?;
-        app.map_fits = map_fits;
 
         let timeout = if page::moving(&app, &motion, now) {
-            pictures::FRAME
+            let frame = if app.page == Page::Eye { pictures::FRAME } else { pictures::FRAME * 2 };
+            if now >= next_frame {
+                next_frame = (next_frame + frame).max(Instant::now());
+            }
+            next_frame.saturating_duration_since(Instant::now())
         } else if app.finished_at.is_none() || copying > 0 {
             Duration::from_millis(100)
         } else {
@@ -470,11 +512,14 @@ fn run(terminal: &mut DefaultTerminal, options: &Options, script: Option<PathBuf
                 Action::Rescan => {
                     drop(child.take());
                     (child, rx) = start_source(options, script.as_ref())?;
-                    motion = Motion::new(!options.no_anim, Instant::now());
-                    let mut fresh = App::new(options.demo, !options.no_anim, Instant::now());
+                    motion = Motion::new(animate, Instant::now());
+                    let mut fresh = App::new(options.demo, animate, Instant::now());
                     fresh.visible = app.visible;
                     fresh.focus = app.focus;
                     fresh.pictures = app.pictures;
+                    fresh.beside = app.beside;
+                    fresh.hardware = app.hardware.clone();
+                    fresh.hardware_at = app.hardware_at;
                     fresh.theme.clone_from(&theme.name);
                     for (list, old) in fresh.lists.iter_mut().zip(&app.lists) {
                         list.filter.clone_from(&old.filter);
@@ -613,9 +658,9 @@ mod tests {
         let mut images = Vec::new();
         for (index, placement) in scene.placements.iter().filter(|_| app.pictures).enumerate() {
             let (w, h) = (u32::from(placement.rect.width) * cell_w, u32::from(placement.rect.height) * cell_h);
-            let pixmap = page::paint(&placement.picture, pal, w, h, cell_h as f32).or_else(|| tiny_skia::Pixmap::new(w, h));
+            let pixmap = stage::paint(&placement.picture, pal, w, h, cell_h as f32).or_else(|| tiny_skia::Pixmap::new(w, h)).unwrap();
             let file = format!("{name}-image-{index}.png");
-            pixmap.unwrap().save_png(dir.join(&file)).unwrap();
+            pixmap.save_png(dir.join(&file)).unwrap();
             images.push(json!({"x": placement.rect.x, "y": placement.rect.y, "png": file}));
         }
 
@@ -631,18 +676,47 @@ mod tests {
         std::fs::write(dir.join(format!("{name}.json")), frame.to_string()).unwrap();
     }
 
-    fn render(app: &App, width: u16, height: u16, now: Instant) -> (ratatui::buffer::Buffer, page::Scene) {
+    /// The page in characters below the size of the whole stage; `page` shows what the terminal gets.
+    /// The page in characters.
+    fn render(app: &App, width: u16, height: u16) -> (ratatui::buffer::Buffer, page::Scene) {
+        let mut app = app.clone();
+        app.pictures = false;
+        app.fit_page(page::page_for(&app, width, height, (10, 21)));
+        page(&app, width, height)
+    }
+
+    fn page(app: &App, width: u16, height: u16) -> (ratatui::buffer::Buffer, page::Scene) {
         let pal = palette::Palette::paper();
+        let now = app.started + Duration::from_secs(60);
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         let mut scene = None;
-        let motion = Motion::new(false, now);
-        terminal.draw(|frame| scene = Some(page::draw(frame, app, &motion, &pal, now, (10, 21)))).unwrap();
+        terminal.draw(|frame| scene = Some(page::draw(frame, app, &Motion::new(false, now), &pal, now, (10, 21)))).unwrap();
         (terminal.backend().buffer().clone(), scene.unwrap())
     }
 
+    fn rows_of(buffer: &ratatui::buffer::Buffer) -> Vec<String> {
+        (0..buffer.area.height).map(|y| (0..buffer.area.width).map(|x| buffer[(x, y)].symbol()).collect()).collect()
+    }
+
+    /// Every word of the open window, page after page.
+    fn paged(app: &App, width: u16, height: u16) -> String {
+        let mut app = app.clone();
+        app.pictures = false;
+        app.fit_page(page::page_for(&app, width, height, (10, 21)));
+        let mut lines = Vec::new();
+        loop {
+            let (buffer, scene) = page(&app, width, height);
+            let at = scene.overlay.expect("an open window");
+            lines.extend((at.y..at.bottom()).map(|y| (at.x..at.right()).map(|x| buffer[(x, y)].symbol()).collect::<String>()));
+            if app.window_more.get() == 0 {
+                return lines.join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
+            }
+            app.scroll_window(true);
+        }
+    }
+
     fn screen(app: &App, width: u16, height: u16) -> Vec<String> {
-        let (buffer, _) = render(app, width, height, app.started + Duration::from_secs(60));
-        (0..height).map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect()).collect()
+        rows_of(&render(app, width, height).0)
     }
 
     fn key(code: KeyCode) -> KeyEvent {
@@ -661,46 +735,252 @@ mod tests {
         text.chars().map(KeyCode::Char).collect()
     }
 
+    fn stage_parts(app: &App, width: u16, height: u16) -> Vec<(ratatui::layout::Rect, stage::Part)> {
+        let (_, scene) = page(app, width, height);
+        scene.placements.into_iter().map(|placement| (placement.rect, placement.picture)).collect()
+    }
+
+    #[test]
+    fn the_new_page_covers_the_window_without_gaps_or_overlaps() {
+        let mut app = demo_at(30_000);
+        for visible in [[true; 5], [true, true, false, false, false], [false, true, true, true, true], [true, false, true, false, true], [false, false, false, true, false]] {
+            app.visible = visible;
+            for (width, height) in [(254u16, 60u16), (271, 73), (284, 68), (358, 85), (419, 97), (382, 68), (80, 24), (100, 30), (130, 36), (173, 55), (207, 47), (211, 68), (211, 97), (250, 58)] {
+                let parts = stage_parts(&app, width, height);
+                let mut seen = vec![0u8; usize::from(width) * usize::from(height)];
+                for (rect, _) in &parts {
+                    assert!(rect.right() <= width && rect.bottom() <= height, "{visible:?} {width}x{height} {rect:?}");
+                    for cell in rect.positions() {
+                        seen[usize::from(cell.y) * usize::from(width) + usize::from(cell.x)] += 1;
+                    }
+                }
+                assert!(seen.iter().all(|count| *count <= 1), "{visible:?} {width}x{height}: pictures overlap");
+                if visible[1] && visible[2..].iter().any(|on| *on) && width >= 173 {
+                    assert!(seen.iter().all(|count| *count == 1), "{visible:?} {width}x{height}: a gap in the page");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_wire_is_drawn_from_its_port_to_the_eye() {
+        let mut app = demo_at(30_000);
+        for visible in [[true; 5], [false, true, true, true, true], [true, true, true, false, false], [true, true, false, false, false]] {
+            app.visible = visible;
+            for (width, height) in (176..=420).step_by(7).flat_map(|width| [56, 59, 63, 68, 71, 74, 80, 97].map(|height| (width, height))) {
+                let area = ratatui::layout::Rect::new(0, 0, width, height);
+                let Some(plan) = stage::layout(&app, area, (10, 21)) else { panic!("{width}x{height}") };
+                let (_, scene) = page(&app, width, height);
+                let loose = plan.loose_wires(&scene);
+                assert!(loose.is_empty(), "{visible:?} {width}x{height}: {loose:?}");
+                let astray = plan.stray_wires();
+                assert!(astray.is_empty(), "{visible:?} {width}x{height}: {astray:?}");
+            }
+        }
+    }
+
+    /// The last line of the page, in pictures or in characters.
+    fn page_keys(app: &App, width: u16, height: u16) -> String {
+        if app.pictures { stage_parts(app, width, height).last().and_then(|(_, part)| part.words().pop()).unwrap_or_default() } else { screen(app, width, height).pop().unwrap_or_default() }
+    }
+
+    fn page_words(app: &mut App, width: u16, height: u16) -> Vec<String> {
+        app.fit_page(page::page_for(app, width, height, (10, 21)));
+        stage_parts(app, width, height).iter().flat_map(|(_, part)| part.words()).collect()
+    }
+
+    #[test]
+    fn lists_that_do_not_fit_share_a_place_and_the_focused_one_shows() {
+        let mut app = demo_at(30_000);
+        for (width, height) in [(211, 68), (130, 36), (80, 24)] {
+            app.focus = Pane::Updates;
+            app.beside = Pane::Problems;
+            let shared = page_words(&mut app, width, height);
+            assert!(shared.iter().any(|line| line.contains("⁴  PROBLEMS   ⁵  LIVE EVENTS")), "{width}x{height}: {shared:#?}");
+            assert!(shared.iter().any(|line| line.contains("0.55.2-1   0.56.0-1")), "{width}x{height}: the updates show");
+            press(&mut app, &[KeyCode::Tab, KeyCode::Tab]);
+            assert_eq!(app.focus, Pane::Events);
+            assert!(page_words(&mut app, width, height).iter().any(|line| line.contains("chromium   ERROR:gpu_init")), "{width}x{height}: the events show");
+        }
+        app.focus = Pane::Updates;
+        assert!(page_words(&mut app, 211, 68).iter().any(|line| line.contains("chromium   ERROR:gpu_init")), "the events stay when the focus goes back");
+    }
+
+    #[test]
+    fn a_small_window_shows_the_values_as_lines_and_its_window_alone() {
+        let mut app = demo_at(30_000);
+        app.hardware = std::sync::Arc::new(hardware::Hardware::demo());
+        let words = page_words(&mut app, 100, 30);
+        for line in ["PENDING   14 updates", "DISK USAGE   61%"] {
+            assert!(words.iter().any(|shown| shown == line), "{line:?} missing in {words:#?}");
+        }
+        assert!(words.iter().any(|line| line.starts_with("GPU   ") && line.ends_with("°C")), "{words:#?}");
+        assert!(!page_words(&mut app, 80, 24).iter().any(|line| line.starts_with("GPU   ")));
+        app.focus = Pane::Events;
+        assert!(!page_words(&mut app, 100, 30).iter().any(|line| line.contains("1 bar = ")), "a legend without its bars");
+        app.focus = Pane::Updates;
+        press(&mut app, &[KeyCode::Enter]);
+        let words = page_words(&mut app, 80, 24);
+        assert!(words.iter().any(|line| line.starts_with("hyprland   1 / 14")) && words.iter().any(|line| line == "version   0.55.2-1 → 0.56.0-1"), "{words:#?}");
+        assert!(!words.iter().any(|line| line.contains("PENDING") || line.contains("LIVE EVENTS")), "{words:#?}");
+        press(&mut app, &[KeyCode::Esc]);
+        assert!(!app.overlay && !app.options);
+    }
+
+    #[test]
+    fn a_long_window_can_be_paged_through() {
+        let mut app = demo_at(30_000);
+        app.enter_tiles();
+        press(&mut app, &[KeyCode::Left, KeyCode::Enter]);
+        assert_eq!(app.tile, Some(5));
+        let first = page_words(&mut app, 80, 24);
+        let more = app.window_more.get();
+        assert!(more > 0 && first.iter().any(|line| line == &format!("↓ {more} more")), "{first:#?}");
+        assert!(page_words(&mut app, 80, 24).iter().any(|line| line.contains("PgUp/PgDn page")));
+        press(&mut app, &[KeyCode::PageDown]);
+        let second = page_words(&mut app, 80, 24);
+        assert!(app.window_more.get() < more && second[2] != first[2], "{second:#?}");
+        press(&mut app, &[KeyCode::PageUp]);
+        assert_eq!(page_words(&mut app, 80, 24)[..3], first[..3]);
+        press(&mut app, &[KeyCode::PageDown, KeyCode::Right]);
+        page_words(&mut app, 80, 24);
+        assert_eq!(app.window_row.get(), 0, "the next window starts at its first line");
+    }
+
+    #[test]
+    fn the_windows_of_the_panels_show_what_the_panels_do_not() {
+        let mut app = demo_at(30_000);
+        app.hardware = std::sync::Arc::new(hardware::Hardware::demo());
+        app.enter_band();
+        app.overlay = true;
+        let facts: [&[&str]; 4] = [
+            &["CPU  ·  KERNEL   ", "running   ", "LOAD PER THREAD   0–100%   16"],
+            &["RAM  ·  PROGRAMS   ", "LARGEST PROGRAMS   full bar = 4.2 GiB", "chromium   4.2 GiB"],
+            &["GPU  ·  DRIVER   ", "memory clock   9,501 MHz", "fan   38%", "video   encoder 0%  ·  decoder 12%"],
+            &["NET  ·  ENP4S0   ", "dropped   0 packets", "errors   0 packets"],
+        ];
+        for facts in facts {
+            let words = page_words(&mut app, 211, 68);
+            for fact in facts {
+                assert!(words.iter().any(|line| line.starts_with(fact)), "{fact:?} missing in {words:#?}");
+            }
+            press(&mut app, &[KeyCode::Right]);
+        }
+        assert_eq!(app.part, Some(0), "four panels, then the first again");
+        press(&mut app, &[KeyCode::Right]);
+        page_words(&mut app, 211, 68);
+        assert_eq!(window(&app)[..2], ["RAM  ·  PROGRAMS", "chromium      4.2 GiB"], "the copy is the window that is open");
+    }
+
+    #[test]
+    fn readings_that_are_missing_leave_no_line() {
+        let mut app = demo_at(30_000);
+        let mut sample = hardware::demo(1);
+        sample.threads.clear();
+        sample.programs.clear();
+        sample.gpu = Some(hardware::Gpu { driver: Some("amdgpu".into()), core: Some(600.0), core_most: Some(2520.0), fan: Some(hardware::Fan::Rpm(0)), ..Default::default() });
+        app.health.nvidia = None;
+        std::sync::Arc::make_mut(&mut app.hardware).push(sample);
+        app.enter_band();
+        app.overlay = true;
+        assert!(!page_words(&mut app, 211, 68).iter().any(|line| line.contains("LOAD PER THREAD")));
+        press(&mut app, &[KeyCode::Right]);
+        assert!(!page_words(&mut app, 211, 68).iter().any(|line| line.contains("LARGEST PROGRAMS")));
+        press(&mut app, &[KeyCode::Right]);
+        page_words(&mut app, 211, 68);
+        assert_eq!(window(&app), ["GPU  ·  DRIVER", "driver        amdgpu", "core clock    600 MHz  ·  max 2,520 MHz", "fan           0 rpm"]);
+    }
+
+    #[test]
+    fn an_open_window_survives_every_size() {
+        let mut app = demo_at(30_000);
+        app.enter_band();
+        press(&mut app, &[KeyCode::Right, KeyCode::Right, KeyCode::Enter]);
+        let part = app.part;
+        for (width, height) in [(419, 97), (211, 68), (100, 30), (80, 24), (211, 68)] {
+            assert!(page_words(&mut app, width, height).iter().any(|line| line.starts_with("GPU  ·  DRIVER")), "{width}x{height}");
+            assert_eq!((app.overlay, app.part), (true, part));
+        }
+        page_words(&mut app, 80, 24);
+        press(&mut app, &[KeyCode::Esc]);
+        page_words(&mut app, 80, 24);
+        assert_eq!(app.part, None, "no focus on a panel that the page does not show");
+    }
+
+    #[test]
+    fn the_new_page_shows_the_facts_of_every_panel() {
+        let app = demo_at(30_000);
+        for (width, height) in [(254, 60), (419, 97)] {
+            let words = stage_parts(&app, width, height).iter().flat_map(|(_, part)| part.words()).collect::<Vec<_>>();
+            for fact in ["PENDING   390 MiB   14 updates   2 high  ·  3 medium  ·  9 low", "SINCE UPGRADE   10-03 21:10   14 d  2 h", "DISK USAGE   183 GiB free   61%   cache 4.2 GiB, 1.8 freeable  ·  4 orphans", "BEFORE UPDATE   8 checks   REVIEW FIRST", "³  UPDATES   1 / 14  ·  2 AUR · 2 Flatpak · 2 mise", "hyprland   0.55.2-1   0.56.0-1   repo   high", "dbus-broker-launch   error   151", "following  ·  1 bar = 30 s"] {
+                assert!(words.iter().any(|line| line.contains(fact)), "{fact:?} missing at {width}x{height}: {words:#?}");
+            }
+            assert!(words.iter().any(|line| line == "12345 show/hide   ·   Tab focus   ·   ↑↓ select   ·   Enter open   ·   / filter   ·   Esc options   ·   r rescan   ·   q quit"), "{words:#?}");
+        }
+    }
+
+    #[test]
+    fn a_window_over_the_new_page_leaves_the_rest_running() {
+        let mut app = demo_at(30_000);
+        for (tile, part) in (0..6).map(|tile| (Some(tile), None)).chain((0..7).map(|part| (None, Some(part)))) {
+            (app.tile, app.part, app.overlay) = (tile, part, true);
+            for (width, height) in [(284, 68), (211, 68), (173, 55)] {
+                let (_, scene) = page(&app, width, height);
+                let window = scene.overlay.expect("a detail window");
+                let eye = scene.eye.expect("the eye");
+                assert!(scene.placements.iter().any(|placement| placement.picture.alive()), "the eye stays with {tile:?} {part:?}");
+                assert!(!window.intersects(eye), "{tile:?} {part:?} {width}x{height}: {window:?} covers the eye {eye:?}");
+            }
+        }
+    }
+
     #[test]
     fn small_terminal_shows_needed_size() {
         let pal = palette::Palette::paper();
-        let now = Instant::now();
-        let app = App::new(true, false, now);
-        for (width, height) in [(100, 30), (149, 44), (150, 43)] {
-            let (buffer, scene) = render(&app, width, height, now);
-            let rows: Vec<String> = (0..height).map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect()).collect();
-            let current = format!("Width = {width} Height = {height}");
-            let (y, x) = rows.iter().enumerate().find_map(|(y, row)| row.find(&current).map(|x| (y as u16, x as u16))).expect("current size shown");
-            assert!(rows.iter().any(|row| row.contains("Terminal size too small:")), "{width}x{height}");
-            assert!(rows.iter().any(|row| row.contains("Width = 150 Height = 44")), "{width}x{height}");
+        let app = App::new(true, false, Instant::now());
+        for (width, height) in [(79, 24), (80, 23), (60, 20)] {
+            let (buffer, scene) = render(&app, width, height);
+            let rows = rows_of(&buffer);
+            let (x, y) = find(&rows, &format!("Width = {width} Height = {height}")).expect("current size shown");
+            assert!(find(&rows, "Terminal size too small:").is_some(), "{width}x{height}");
+            assert!(find(&rows, "Width = 80 Height = 24").is_some(), "{width}x{height}");
             assert!(scene.placements.is_empty(), "{width}x{height}");
-            let fg = |offset: u16| buffer[(x + offset, y)].fg;
-            assert_eq!(fg(8), if width < 150 { pal.alert } else { pal.ink }, "{width}x{height}");
-            assert_eq!(fg(21), if height < 44 { pal.alert } else { pal.ink }, "{width}x{height}");
+            assert_eq!(buffer[(x + 8, y)].fg, if width < 80 { pal.alert } else { pal.ink }, "{width}x{height}");
+            assert_eq!(buffer[(x + 20, y)].fg, if height < 24 { pal.alert } else { pal.ink }, "{width}x{height}");
         }
-        render(&app, 20, 1, now);
-        render(&app, 1, 1, now);
-        let (buffer, scene) = render(&app, 150, 44, now);
-        assert!(!buffer.content().iter().map(|cell| cell.symbol()).collect::<String>().contains("Terminal size too small:"));
-        assert_eq!(scene.placements.len(), 8);
+        render(&app, 20, 1);
+        render(&app, 1, 1);
+        assert!(find(&screen(&app, 80, 24), "Terminal size too small:").is_none());
+    }
+
+    #[test]
+    fn with_pictures_the_page_fits_down_to_the_size_of_a_classic_terminal() {
+        let mut app = demo_at(30_000);
+        for (width, height, needed) in [(79u16, 24u16, "Width = 80 Height = 24"), (80, 23, "Width = 80 Height = 24")] {
+            assert_eq!(page::page_for(&app, width, height, (10, 21)), None);
+            let (buffer, _) = page(&app, width, height);
+            assert!(buffer.content().iter().map(|cell| cell.symbol()).collect::<String>().contains(needed), "{width}x{height}");
+        }
+        for (width, height, shown) in [(80, 24, Page::Lines { panels: false }), (120, 40, Page::Lines { panels: true }), (175, 55, Page::Eye), (211, 68, Page::Eye), (419, 97, Page::Eye)] {
+            assert_eq!(page::page_for(&app, width, height, (9, 21)), Some(shown), "{width}x{height}");
+        }
+        app.pictures = false;
+        for (width, height, shown) in [(79, 24, None), (80, 24, Some((false, false))), (100, 30, Some((false, true))), (149, 60, Some((false, true))), (150, 38, Some((false, true))), (150, 39, Some((true, true)))] {
+            assert_eq!(page::page_for(&app, width, height, (10, 21)), shown.map(|(wide, panels)| Page::Text { wide, panels }), "{width}x{height}");
+        }
     }
 
     #[test]
     fn hidden_panels_lower_the_needed_size() {
-        let now = Instant::now();
-        let mut app = App::new(true, false, now);
-        assert_eq!(page::min_size(&app), (150, 44));
-        app.visible = [false, true, false, false, false];
-        assert_eq!(page::min_size(&app), (150, 17));
-        let (buffer, scene) = render(&app, 150, 17, now);
-        assert!(!buffer.content().iter().map(|cell| cell.symbol()).collect::<String>().contains("Terminal size too small:"));
-        assert_eq!(scene.placements.len(), 8);
-        app.visible = [true, false, false, false, false];
-        assert_eq!(page::min_size(&app), (150, 17));
-        app.visible = [false, false, true, true, false];
-        assert_eq!(page::min_size(&app), (100, 13));
-        app.visible = [true, false, true, true, false];
-        assert_eq!(page::min_size(&app), (150, 27));
+        let mut app = App::new(true, false, Instant::now());
+        for (visible, height) in [([true; 5], 24), ([false, true, true, true, true], 20), ([true, true, false, false, false], 15), ([false, true, false, false, false], 11)] {
+            app.visible = visible;
+            assert_eq!(stage::least(&app), (80, height));
+            for pictures in [true, false] {
+                app.pictures = pictures;
+                assert!(page::page_for(&app, 80, height, (10, 21)).is_some() && page::page_for(&app, 80, height - 1, (10, 21)).is_none(), "{visible:?}");
+            }
+        }
     }
 
     fn crowded_app(now: Instant) -> App {
@@ -743,9 +1023,9 @@ mod tests {
     fn crowded_data_never_panics() {
         let now = Instant::now();
         let mut app = crowded_app(now);
-        let later = now + Duration::from_secs(60);
+        let draws = |app: &App, width: u16, height: u16| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop((render(app, width, height), page(app, width, height))))).is_ok();
         let mut failures = Vec::new();
-        for (width, height) in [(150, 44), (200, 60)] {
+        for (width, height) in [(80, 24), (150, 44), (200, 60)] {
             for mask in 0..32u8 {
                 for focus in Pane::ALL {
                     for (overlay, editing) in [(false, false), (true, false), (false, true)] {
@@ -759,8 +1039,7 @@ mod tests {
                                     list.filter = filter.into();
                                     list.selected = selected;
                                 }
-                                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(render(&app, width, height, later))));
-                                if outcome.is_err() {
+                                if !draws(&app, width, height) {
                                     failures.push(format!("{width}x{height} mask {mask:05b} {focus:?} overlay {overlay} editing {editing} selected {selected} filter {filter:?}"));
                                 }
                             }
@@ -775,15 +1054,14 @@ mod tests {
             list.selected = 0;
         }
         app.editing = false;
-        for (width, height) in [(150, 44), (200, 60), (150, 17)] {
+        for (width, height) in [(80, 24), (150, 44), (200, 60), (150, 17), (80, 11)] {
             for mask in 0..32u8 {
                 app.visible = std::array::from_fn(|panel| mask & (1 << panel) != 0);
                 for overlay in [false, true] {
                     app.overlay = overlay;
-                    for stop in 0..13usize {
-                        (app.tile, app.part) = if stop < 6 { (Some(stop), None) } else { (None, Some(stop - 6)) };
-                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(render(&app, width, height, later))));
-                        if outcome.is_err() {
+                    for stop in 0..10usize {
+                        (app.tile, app.part) = if stop < 6 { (Some(stop), None) } else { (None, Some(stage::PARTS[stop - 6])) };
+                        if !draws(&app, width, height) {
                             failures.push(format!("{width}x{height} mask {mask:05b} overlay {overlay} tile {:?} part {:?}", app.tile, app.part));
                         }
                     }
@@ -801,7 +1079,7 @@ mod tests {
             let name = app.visible_updates()[selected].name[..7].to_string();
             let rows = screen(&app, 150, 44);
             assert!(rows.iter().any(|row| row.contains(&name)), "selection {selected} not listed");
-            assert!(rows.iter().any(|row| row.contains(&format!("{} of 450", selected + 1))), "no position for {selected}");
+            assert!(rows.iter().any(|row| row.contains(&format!("{} / 450", selected + 1))), "no position for {selected}");
         }
     }
 
@@ -824,7 +1102,7 @@ mod tests {
         assert!(!app.editing);
         assert_eq!(app.lists[0].filter, "pkg-04");
         assert_eq!(app.rows(Pane::Updates), 10);
-        assert!(screen(&app, 150, 44).iter().any(|row| row.contains("UPDATES · 10")));
+        assert!(screen(&app, 150, 44).iter().any(|row| row.contains("UPDATES") && row.contains("1 / 10")));
 
         press(&mut app, &[KeyCode::Enter]);
         assert!(app.overlay);
@@ -861,14 +1139,15 @@ mod tests {
     fn escape_opens_the_options_in_the_eye() {
         let now = Instant::now();
         let mut app = crowded_app(now);
-        let keys = |app: &App| screen(app, 170, 50).last().unwrap().trim().to_string();
-        assert!(keys(&app).ends_with("q quit   Esc options"), "{}", keys(&app));
+        let keys = |app: &mut App| page_words(app, 211, 68).last().unwrap().clone();
+        assert!(keys(&mut app).ends_with("Esc options   ·   r rescan   ·   q quit"), "{}", keys(&mut app));
         press(&mut app, &[KeyCode::Esc]);
         assert!(app.options);
-        assert_eq!(keys(&app), "type to filter   ←→ change   Esc close");
+        assert_eq!(keys(&mut app), "type to filter   ·   ←→ change   ·   Esc close");
         assert_eq!(press(&mut app, &[KeyCode::Char('3'), KeyCode::Down, KeyCode::Char('q')]), Action::ThemeFilter);
         assert!(app.visible[2] && app.lists[0].selected == 0);
-        assert_eq!((app.theme_filter.as_str(), keys(&app).as_str()), ("3q", "type to filter   ←→ change   Esc clear"));
+        assert_eq!(app.theme_filter, "3q");
+        assert_eq!(keys(&mut app), "type to filter   ·   ←→ change   ·   Esc clear");
         assert_eq!(press(&mut app, &[KeyCode::Backspace]), Action::ThemeFilter);
         assert_eq!(app.theme_filter, "3");
         assert_eq!(press(&mut app, &[KeyCode::Left]), Action::Theme(false));
@@ -879,7 +1158,7 @@ mod tests {
         assert!(!app.options);
 
         app.lists[0].filter = "pkg".into();
-        assert!(!keys(&app).contains("Esc options"));
+        assert!(!keys(&mut app).contains("Esc options"));
         press(&mut app, &[KeyCode::Esc]);
         assert!(!app.options && app.lists[0].filter.is_empty());
         press(&mut app, &[KeyCode::Enter, KeyCode::Esc]);
@@ -891,7 +1170,8 @@ mod tests {
         for hide in [|app: &mut App| app.pictures = false, |app: &mut App| app.visible[1] = false] {
             let mut app = crowded_app(now);
             hide(&mut app);
-            assert!(!keys(&app).contains("Esc options"));
+            app.fit_page(page::page_for(&app, 211, 68, (10, 21)));
+            assert!(!page_keys(&app, 211, 68).contains("Esc options"));
             press(&mut app, &[KeyCode::Esc]);
             assert!(!app.options);
         }
@@ -916,24 +1196,69 @@ mod tests {
     }
 
     #[test]
-    fn a_window_too_small_for_the_eye_keeps_the_options_shut() {
+    fn a_window_too_small_for_the_page_keeps_the_options_shut() {
         let now = Instant::now();
         let mut app = crowded_app(now);
-        assert!(!page::fits(&app, 80, 24) && page::fits(&app, 170, 50));
-        app.fit_page(page::fits(&app, 80, 24));
-        assert!(screen(&app, 80, 24).iter().any(|row| row.contains("Terminal size too small:")));
+        assert!(page::page_for(&app, 60, 20, (10, 21)).is_none());
+        app.fit_page(page::page_for(&app, 60, 20, (10, 21)));
+        assert!(screen(&app, 60, 20).iter().any(|row| row.contains("Terminal size too small:")));
         assert_eq!(press(&mut app, &[KeyCode::Esc]), Action::Nothing);
         assert!(!app.options);
         assert_eq!(press(&mut app, &[KeyCode::Char('q')]), Action::Quit);
 
-        app.fit_page(page::fits(&app, 170, 50));
+        app.fit_page(page::page_for(&app, 170, 50, (10, 21)));
         press(&mut app, &[KeyCode::Esc]);
         assert!(app.options);
-        app.fit_page(page::fits(&app, 80, 24));
+        app.fit_page(page::page_for(&app, 60, 20, (10, 21)));
         assert!(!app.options && app.dilation(now) == 0.0);
         assert_eq!(press(&mut app, &[KeyCode::Char('q')]), Action::Quit);
-        app.fit_page(page::fits(&app, 170, 50));
-        assert!(!app.options && screen(&app, 170, 50).last().unwrap().trim().ends_with("q quit   Esc options"));
+        app.fit_page(page::page_for(&app, 170, 50, (10, 21)));
+        assert!(!app.options && page_keys(&app, 170, 50).contains("Esc options"));
+    }
+
+    #[test]
+    fn a_small_window_opens_the_options_in_a_pupil_of_its_own() {
+        let mut app = demo_at(30_000);
+        app.fit_page(page::page_for(&app, 80, 24, (10, 21)));
+        for focus in [Pane::Updates, Pane::Problems, Pane::Events] {
+            app.focus = focus;
+            let words = page_words(&mut app, 80, 24);
+            assert!(words.last().unwrap().contains("Esc options") && words.last().unwrap().contains("q quit"), "{:?}", words.last());
+        }
+        assert!(!page_words(&mut app, 80, 24).contains(&"OPTIONS".to_string()));
+        press(&mut app, &[KeyCode::Esc, KeyCode::Char('n'), KeyCode::Char('o')]);
+        app.skipped = true;
+        for (width, height) in [(80, 24), (120, 40), (150, 30)] {
+            let words = page_words(&mut app, width, height);
+            assert!(words.contains(&"OPTIONS".to_string()) && words.contains(&"filter no▌".to_string()), "{width}x{height}: {words:?}");
+            assert!(words.last().unwrap().contains("type to filter") && words.last().unwrap().contains("Esc clear"));
+        }
+        app.fit_page(page::page_for(&app, 358, 97, (10, 21)));
+        assert!(app.options && app.eye_shown());
+        app.fit_page(page::page_for(&app, 80, 24, (10, 21)));
+        press(&mut app, &[KeyCode::Esc, KeyCode::Esc]);
+        assert!(!app.options && !page_words(&mut app, 80, 24).contains(&"OPTIONS".to_string()));
+        app.visible = [false, true, false, false, false];
+        app.fit_page(page::page_for(&app, 80, 11, (10, 21)));
+        press(&mut app, &[KeyCode::Esc]);
+        assert!(page_words(&mut app, 80, 11).contains(&"OPTIONS".to_string()));
+    }
+
+    #[test]
+    fn the_options_close_when_nobody_chooses() {
+        let mut app = App::new(true, false, Instant::now());
+        press(&mut app, &[KeyCode::Esc]);
+        let opened = app.options_used;
+        app.leave_options(opened + Duration::from_millis(9_900));
+        assert!(app.options);
+        press(&mut app, &[KeyCode::Char('l')]);
+        assert!(app.options_used > opened && app.theme_filter == "l");
+        app.leave_options(app.options_used + Duration::from_millis(9_900));
+        assert!(app.options);
+        app.leave_options(app.options_used + Duration::from_secs(10));
+        assert!(!app.options && app.theme_filter.is_empty());
+        app.leave_options(app.options_used + Duration::from_secs(60));
+        assert!(!app.options);
     }
 
     #[test]
@@ -955,75 +1280,19 @@ mod tests {
         assert_eq!(still.dilation(now), 1.0);
     }
 
-    fn rings(app: &App, width: u16, height: u16) -> Vec<(ratatui::layout::Rect, ink::RingSpec)> {
-        let (_, scene) = render(app, width, height, app.started + Duration::from_secs(60));
-        scene.placements.into_iter().filter_map(|placement| match placement.picture {
-            page::Picture::Ring(spec) => Some((placement.rect, *spec)),
-            _ => None,
-        }).collect()
-    }
-
-    #[test]
-    fn the_rings_grow_with_a_big_window_and_keep_room_for_their_words() {
-        let app = demo_at(30_000);
-        let small = rings(&app, 271, 60);
-        let big = rings(&app, 400, 100);
-        assert_eq!((small.len(), big.len()), (6, 6));
-        assert!(big.iter().all(|(rect, _)| rect.height > small[0].0.height && rect.width == big[0].0.width), "{big:?}");
-        let tile_w = (400 - 2) / 6;
-        for (index, (rect, _)) in rings(&app, 400, 200).iter().enumerate().take(5) {
-            let inner_right = 1 + (index as u16 + 1) * tile_w - 2;
-            assert!(inner_right - (rect.right() + 2) >= 23, "tile {index}: text column of {}", inner_right - (rect.right() + 2));
-        }
-        assert!(small.iter().all(|(rect, _)| rect.height == small[0].0.height), "small windows keep one ring height");
-    }
-
-    #[test]
-    fn the_fill_rings_leave_a_gap_after_every_unit() {
-        let found = rings(&demo_at(30_000), 271, 60);
-        let since = &found[2].1;
-        assert_eq!((since.slots, since.ticks), (90, 30), "the since ring counts days");
-        assert!(!since.dots.is_empty() && since.dots.iter().all(|dot| dot.0 % 3 != 2), "one wedge per day: {:?}", since.dots.iter().map(|dot| dot.0).collect::<Vec<_>>());
-        let disk = &found[4].1;
-        assert_eq!(disk.slots, 100);
-        assert!(!disk.dots.is_empty() && disk.dots.iter().all(|dot| dot.0 % 10 != 9), "one wedge per 10 %");
-        let (rect, _) = found[2];
-        let rows = screen(&demo_at(30_000), 271, 60);
-        let (x, _) = find(&rows, "on 10-03 21:10").unwrap();
-        assert_eq!(x, rect.right() + 2, "the text starts two cells after the ring");
-    }
-
-    #[test]
-    fn the_map_headings_stay_inside_the_frame_in_a_narrow_window() {
-        let mut app = demo_at(26_000);
-        app.visible = [false, false, true, false, false];
-        app.focus = Pane::Updates;
-        for (width, height) in [(92u16, 32u16), (100, 34), (271, 60)] {
-            let rows = screen(&app, width, height);
-            assert!(find(&rows, "outer band low").is_some(), "{width}×{height} shows the map");
-            let (x, y) = find(&rows, "it will depend on 24").unwrap_or_else(|| panic!("{width}: heading cut: {rows:#?}"));
-            assert!(x >= 2 && rows[usize::from(y)].starts_with('│'), "{width}: heading starts at column {x}");
-        }
-        let deps = app.anatomy.as_mut().unwrap().deps.get_mut("hyprland").unwrap();
-        (deps.depends, deps.depends_on, deps.added) = (0, Vec::new(), Vec::new());
-        for (width, height) in [(92u16, 32u16), (100, 34)] {
-            let rows = screen(&app, width, height);
-            let (x, y) = find(&rows, "depends on nothing").unwrap_or_else(|| panic!("{width}: {rows:#?}"));
-            assert!(x >= 2 && rows[usize::from(y)].starts_with('│'), "{width}: heading starts at column {x}: {}", rows[usize::from(y)]);
-        }
-    }
-
     #[test]
     fn update_details_use_the_rows_of_every_window() {
         let app = demo_detail("hyprland");
-        let (buffer, scene) = render(&app, 170, 50, app.started + Duration::from_secs(60));
-        let rect = scene.overlay.expect("window shown");
-        let rows: Vec<String> = (rect.y..rect.bottom()).map(|y| (rect.x..rect.right()).map(|x| buffer[(x, y)].symbol()).collect()).collect();
-        let column = |label: &str| rows.iter().find_map(|row| row.find(&format!("{label} ")).map(|at| row[..at].chars().count())).unwrap_or_else(|| panic!("{label} missing: {rows:#?}"));
-        let labels = ["version", "may fix", "rollback", "updating too", "new deps", "depends on", "required by"];
-        assert!(labels.iter().all(|label| column(label) == column("version")), "{rows:#?}");
-        assert!(rows.iter().all(|row| !row.trim_matches('│').contains('│')), "{rows:#?}");
-        assert!(!scene.placements.iter().any(|placement| rect.intersects(placement.rect)), "no picture inside the window");
+        for (width, height) in [(80, 24), (170, 50), (271, 58)] {
+            let (buffer, scene) = render(&app, width, height);
+            let rect = scene.overlay.expect("window shown");
+            let rows: Vec<String> = (rect.y..rect.bottom()).map(|y| (rect.x..rect.right()).map(|x| buffer[(x, y)].symbol()).collect()).collect();
+            assert!(rows[0].starts_with("hyprland") && rows[0].ends_with("1 / 14") && rows[1].starts_with("━━━━━━━━─"), "{rows:#?}");
+            for label in ["source", "may fix", "rollback", "updating too", "new deps", "depends on"] {
+                assert!(rows.iter().any(|row| row.starts_with(label)), "{label} missing: {rows:#?}");
+            }
+            assert!(rows.iter().all(|row| !row.contains(['│', '┌'])), "{rows:#?}");
+        }
     }
 
     #[test]
@@ -1061,9 +1330,8 @@ mod tests {
         }
         assert!(app.problems.iter().any(|problem| problem.status == "possibly-fixed" && app.updates.iter().any(|update| update.name == problem.package)));
         let pal = palette::Palette::paper();
-        let (_, scene) = render(&app, 170, 50, now + Duration::from_secs(60));
-        let eye = scene.placements.iter().find(|placement| matches!(placement.picture, page::Picture::Eye(_))).expect("the eye is drawn");
-        let pixmap = page::paint(&eye.picture, &pal, u32::from(eye.rect.width) * 10, u32::from(eye.rect.height) * 21, 21.0).expect("the eye paints");
+        let (rect, eye) = stage_parts(&app, 211, 68).into_iter().find(|(_, part)| part.alive()).expect("the eye is drawn");
+        let pixmap = stage::paint(&eye, &pal, u32::from(rect.width) * 10, u32::from(rect.height) * 21, 21.0).expect("the eye paints");
         let Color::Rgb(r, g, b) = pal.teal else { panic!("the accent is not rgb") };
         let accent = pixmap.pixels().iter().map(|pixel| pixel.demultiply()).filter(|pixel| pixel.red().abs_diff(r) <= 30 && pixel.green().abs_diff(g) <= 30 && pixel.blue().abs_diff(b) <= 30).count();
         assert_eq!(accent, 0);
@@ -1075,13 +1343,34 @@ mod tests {
         let version = env!("CARGO_PKG_VERSION");
         let empty = App::new(true, false, now);
         let header = screen(&empty, 170, 50)[0].clone();
-        assert!(header.contains(&format!("rumb {version}")) && !header.contains(&format!("rumb {version} ·")), "{header}");
+        assert!(header.contains(&format!("rumb  {version}")) && !header.contains("machine"), "{header}");
         let mut app = App::new(true, false, now);
         for (time, event) in demo_events() {
             app.apply(event, now + Duration::from_millis(time));
         }
         let header = screen(&app, 170, 50)[0].clone();
-        assert!(header.contains(&format!("rumb {version} · machine")), "{header}");
+        assert!(header.contains(&format!("rumb  {version}     machine   /   Arch Linux")), "{header}");
+    }
+
+    #[test]
+    fn one_to_three_plates_open_at_a_time() {
+        let now = Instant::now();
+        let mut app = App::new(true, true, now);
+        let mut motion = Motion::new(true, now);
+        let mut most = std::collections::BTreeSet::new();
+        let mut open = 0;
+        for frame in 1..=30 * 180 {
+            let at = now + Duration::from_millis(frame * 1000 / 30);
+            motion.step(&mut app, at, 1.0 / 30.0);
+            let hatches = motion.hatches(at);
+            assert!(hatches.iter().all(|hatch| (0.0..=1.0).contains(&hatch.open)), "{hatches:?}");
+            if hatches.is_empty() && open > 0 {
+                most.insert(std::mem::take(&mut open));
+            }
+            open = open.max(hatches.len());
+        }
+        assert_eq!(most.into_iter().collect::<Vec<_>>(), [1, 2, 3]);
+        assert!(Motion::new(false, now).hatches(now + Duration::from_secs(9)).is_empty());
     }
 
     #[test]
@@ -1108,29 +1397,6 @@ mod tests {
     }
 
     #[test]
-    fn three_switches_the_updates_between_map_rows_and_hidden() {
-        let now = Instant::now();
-        let mut app = crowded_app(now);
-        let (_, scene) = render(&app, 358, 85, now);
-        assert!(scene.map_fits);
-        assert!(scene.placements.iter().any(|placement| matches!(placement.picture, page::Picture::Orbit(_))));
-        app.map_fits = scene.map_fits;
-        press(&mut app, &[KeyCode::Char('3')]);
-        assert!(app.visible[2] && !app.updates_map);
-        let (_, scene) = render(&app, 358, 85, now);
-        assert!(!scene.placements.iter().any(|placement| matches!(placement.picture, page::Picture::Orbit(_))));
-        press(&mut app, &[KeyCode::Char('3')]);
-        assert!(!app.visible[2]);
-        press(&mut app, &[KeyCode::Char('3')]);
-        assert!(app.visible[2] && app.updates_map);
-        let (_, scene) = render(&app, 170, 50, now);
-        assert!(!scene.map_fits);
-        app.map_fits = scene.map_fits;
-        press(&mut app, &[KeyCode::Char('3')]);
-        assert!(!app.visible[2]);
-    }
-
-    #[test]
     fn keys_reach_the_instrument_tiles() {
         let mut app = crowded_app(Instant::now());
         press(&mut app, &[KeyCode::BackTab, KeyCode::BackTab]);
@@ -1141,7 +1407,7 @@ mod tests {
         assert_eq!(app.tile, Some(5));
         press(&mut app, &[KeyCode::Enter]);
         assert!(app.overlay);
-        assert!(screen(&app, 150, 44).iter().any(|row| row.contains(":: BEFORE YOU UPDATE")));
+        assert!(screen(&app, 150, 44).iter().any(|row| row.contains("BEFORE YOU UPDATE")));
         press(&mut app, &[KeyCode::Esc]);
         assert!(!app.overlay);
         assert_eq!(app.tile, Some(5));
@@ -1207,128 +1473,40 @@ mod tests {
     }
 
     #[test]
-    fn every_tile_and_list_has_a_thin_frame_and_the_focus_gets_corners() {
-        let now = Instant::now();
+    fn the_focus_underlines_its_tile_its_panel_or_its_list() {
         let pal = palette::Palette::paper();
-        let mut app = system_app(now);
-        let later = now + Duration::from_secs(60);
-        let (buffer, _) = render(&app, 358, 85, later);
-        let rows: Vec<String> = (0..85).map(|y| (0..358).map(|x| buffer[(x, y)].symbol()).collect()).collect();
-        assert_eq!(rows[1].matches('┌').count(), 6);
-        assert_eq!(rows[1].matches('┐').count(), 6);
-        let (_, title) = find(&rows, ":: ³UPDATES").unwrap();
-        assert_eq!(rows[usize::from(title) - 1].matches('┌').count(), 3);
-        app.focus = Pane::Problems;
-        app.tile = Some(2);
-        let (buffer, _) = render(&app, 358, 85, later);
-        let corners: Vec<u16> = (0..358).filter(|x| buffer[(*x, 1)].symbol() == "┌").collect();
-        for (index, x) in corners.iter().enumerate() {
-            let color = if index == 2 { pal.ink } else { pal.rule };
-            assert_eq!([buffer[(*x, 1)].fg, buffer[(*x + 2, 1)].fg, buffer[(*x, 2)].fg], [color; 3], "tile {index}");
-        }
-    }
-
-    #[test]
-    fn the_since_ring_sweeps_the_time_since_the_upgrade() {
-        let now = Instant::now();
-        let mut app = App::new(false, false, now);
-        let upgrade = "2026-10-16T22:58:12+02:00";
-        app.apply(source::Event::Start { last_upgrade: Some(upgrade.into()), problems_since: upgrade.into(), now: Some("2026-10-17T23:58:12+02:00".into()), omarchy: false, last_upgraded: Vec::new() }, now);
-        let (_, scene) = render(&app, 358, 85, now + Duration::from_secs(60));
-        let hands: Vec<u16> = scene.placements.iter().filter_map(|placement| if let page::Picture::Ring(spec) = &placement.picture { spec.hand } else { None }).collect();
-        assert_eq!(hands, [35]);
-    }
-
-    #[test]
-    fn a_detail_window_keeps_the_dots_it_leaves_free() {
-        let now = Instant::now();
-        let mut app = App::new(true, false, now);
-        for (time, event) in demo_events() {
-            app.apply(event, now + Duration::from_millis(time));
-        }
-        let pal = palette::Palette::paper();
-        let marks = |scene: &page::Scene| -> Vec<(ratatui::layout::Rect, tiny_skia::Pixmap)> {
-            scene.placements.iter().filter(|placement| matches!(placement.picture, page::Picture::Marks(_))).map(|placement| (placement.rect, page::paint(&placement.picture, &pal, u32::from(placement.rect.width) * 10, u32::from(placement.rect.height) * 21, 21.0).unwrap())).collect()
-        };
-        for (width, height, pane, beside) in [(271, 85, Pane::Problems, false), (172, 50, Pane::Events, true)] {
-            app.focus = pane;
-            app.overlay = false;
-            let closed = marks(&render(&app, width, height, now + Duration::from_secs(60)).1);
-            app.overlay = true;
-            let (_, scene) = render(&app, width, height, now + Duration::from_secs(60));
-            let window = scene.overlay.expect("a detail window");
-            let around = ratatui::layout::Rect::new(window.x.saturating_sub(1), window.y.saturating_sub(1), window.width + 2, window.height + 2);
-            let open = marks(&scene);
-            assert!(open.iter().all(|(rect, _)| rect.intersection(around).is_empty()));
-            let free: Vec<_> = closed.iter().flat_map(|(rect, full)| rect.positions().filter(|cell| !around.contains(*cell)).map(move |cell| (cell, rect, full))).collect();
-            for (cell, rect, full) in &free {
-                let (part, kept) = open.iter().find(|(part, _)| part.contains(*cell)).expect("the dots of a free cell");
-                let (fx, fy, kx, ky) = (u32::from(cell.x - rect.x) * 10, u32::from(cell.y - rect.y) * 21, u32::from(cell.x - part.x) * 10, u32::from(cell.y - part.y) * 21);
-                assert!((0..21).all(|y| (0..10).all(|x| full.pixel(fx + x, fy + y) == kept.pixel(kx + x, ky + y))), "{width}x{height} {cell:?}");
-            }
-            assert!(free.iter().any(|(cell, _, _)| if beside { (around.y..around.bottom()).contains(&cell.y) } else { cell.y >= around.bottom() }));
-        }
-    }
-
-    #[test]
-    fn a_detail_window_hides_only_the_rings_it_covers() {
-        let now = Instant::now();
-        let mut app = system_app(now);
-        app.tile = Some(0);
-        app.overlay = true;
-        let (_, scene) = render(&app, 358, 85, now + Duration::from_secs(60));
-        let window = scene.overlay.expect("a detail window");
-        let around = ratatui::layout::Rect::new(window.x.saturating_sub(1), window.y.saturating_sub(1), window.width + 2, window.height + 2);
-        assert!(scene.placements.iter().any(|placement| matches!(placement.picture, page::Picture::Ring(_))));
-        assert!(scene.placements.iter().all(|placement| placement.rect.intersection(around).is_empty() || !matches!(placement.picture, page::Picture::Ring(_) | page::Picture::Marks(_))));
-    }
-
-    #[test]
-    fn the_eye_keeps_going_beside_an_open_window() {
         let mut app = demo_at(30_000);
-        app.pictures = true;
-        let mut opened = |tile: Option<usize>, part: Option<usize>| {
-            (app.tile, app.part, app.overlay) = (tile, part, true);
-            let (_, scene) = render(&app, 271, 60, app.started + Duration::from_secs(60));
-            let window = scene.overlay.expect("a detail window");
-            let around = ratatui::layout::Rect::new(window.x.saturating_sub(1), window.y.saturating_sub(1), window.width + 2, window.height + 2);
-            assert!(scene.placements.iter().any(|placement| matches!(placement.picture, page::Picture::Eye(_))), "the eye stays with {tile:?} {part:?} open at {window:?}");
-            assert!(scene.placements.iter().all(|placement| placement.rect.intersection(around).is_empty()), "no picture under the window {window:?}");
+        let lit = |app: &App| {
+            let (buffer, _) = render(app, 170, 50);
+            let rows = rows_of(&buffer);
+            (0..50u16).flat_map(|y| (0..170u16).map(move |x| (x, y))).filter(|cell| buffer[*cell].symbol() == "━").inspect(|cell| assert_eq!(buffer[*cell].fg, pal.ink)).map(|(_, y)| rows[usize::from(y)].clone()).collect::<std::collections::HashSet<_>>().len()
         };
-        for tile in 0..6 {
-            opened(Some(tile), None);
-        }
-        for part in 0..7 {
-            opened(None, Some(part));
-        }
+        assert_eq!(lit(&app), 1);
+        app.enter_tiles();
+        assert_eq!(lit(&app), 1);
+        assert!(render(&app, 170, 50).0[(2, 1)].symbol() == "━");
+        app.enter_band();
+        assert_eq!(lit(&app), 1);
+        app.leave_band();
+        app.focus = Pane::Events;
+        assert_eq!(lit(&app), 1);
     }
 
     #[test]
-    fn the_band_never_drops_a_red_or_yellow_fact() {
-        let now = Instant::now();
-        let pal = palette::Palette::paper();
-        for (width, height) in [(150, 44), (170, 50), (358, 85)] {
+    fn the_count_of_the_problems_says_since_when() {
+        let heading = |upgrade: Option<&str>, since: &str| {
+            let now = Instant::now();
             let mut app = App::new(false, false, now);
-            app.apply(done("reading the running kernel", json!({"running": "7.2.5-3-omarchy", "installed": "7.2.8-9", "package": "linux-omarchy", "uptime_seconds": 90_000, "reboot_pending": true})), now);
-            app.apply(done("reading the loaded nvidia module", json!({"loaded": "610.57.04", "installed": "615.78.08-1"})), now);
-            app.apply(done("reading the running Hyprland", json!({"running": "0.56.2", "installed": "0.56.3-1"})), now);
-            let (buffer, _) = render(&app, width, height, now);
-            let rows: Vec<String> = (0..height).map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect()).collect();
-            for word in ["· reboot", "· relogin"] {
-                let (x, y) = find(&rows, word).unwrap_or_else(|| panic!("{word} missing at {width}x{height}"));
-                assert_eq!(buffer[(x + 2, y)].fg, pal.alert, "{word} at {width}x{height}");
-            }
-            assert_eq!(rows.iter().filter(|row| row.contains("· reboot")).count(), 2, "{width}x{height}");
-
-            let mut app = App::new(false, false, now);
-            app.apply(done("reading the loaded nvidia module", json!({"loaded": "610.57.04", "installed": "610.57.04-1"})), now);
-            app.apply(done("reading the running Hyprland", json!({"running": "0.56.2", "installed": "0.56.2-2"})), now);
-            app.apply(stage("updates", json!({"updates": [{"name": "nvidia-utils", "old": "610.57.04-1", "new": "615.78.08-1", "source": "repo", "bump": "major", "risk": "high"}]})), now);
-            app.apply(stage("problems", json!({"problems": [], "activity": [], "config_errors": 2})), now);
-            let rows = screen(&app, width, height);
-            assert!(find(&rows, "· 615.78 pending").is_some(), "nvidia at {width}x{height}");
-            assert!(find(&rows, "· 2 config errors").is_some(), "config at {width}x{height}");
-        }
+            assert_eq!(stage::counted_since(&app), "COUNT");
+            app.apply(source::Event::Start { last_upgrade: upgrade.map(str::to_string), problems_since: since.into(), now: Some("2026-10-28T09:00:03+01:00".into()), omarchy: false, last_upgraded: Vec::new() }, now);
+            stage::counted_since(&app)
+        };
+        let upgrade = "2026-10-20T21:10:00+02:00";
+        assert_eq!(heading(Some(upgrade), upgrade), "SINCE UPGRADE");
+        assert_eq!(heading(None, "2026-10-21T09:00:00+02:00"), "7 DAYS");
+        assert_eq!(heading(Some(upgrade), "2026-10-27T09:00:00+01:00"), "1 DAY");
+        assert_eq!(heading(Some(upgrade), "2026-10-15T00:00:00+02:00"), "SINCE 10-15");
+        assert_eq!(heading(None, "2026-10-28T08:59:00+01:00"), "SINCE 10-28");
     }
 
     #[test]
@@ -1337,20 +1515,10 @@ mod tests {
         let mut app = system_app(now);
         app.tile = Some(5);
         app.overlay = true;
-        let rows = screen(&app, 358, 85);
+        let rows = window(&app);
         for line in ["omarchy-update takes one first · pacman -Syu takes none", "after this update · kernel 7.2.5-3 → 7.2.8-9 · nvidia 610.57 → 615.78", "167 GiB available · ≈ 7.5 GiB needed", "nvidia-utils  610.57.04 → 615.78.08 · critical package, major version jump"] {
             assert!(find(&rows, line).is_some(), "missing {line:?}");
         }
-        app.overlay = false;
-        let value = |rows: &[String], name: &str| {
-            let row = rows.iter().take(16).find(|row| row.contains(&format!(" {name} "))).unwrap_or_else(|| panic!("no {name} row"));
-            row.split(&format!(" {name} ")).nth(1).and_then(|tail| tail.split('│').next()).unwrap_or_default().trim().to_string()
-        };
-        let wide = screen(&app, 358, 85);
-        assert_eq!([value(&wide, "risk"), value(&wide, "reboot"), value(&wide, "snapshot"), value(&wide, "space")], ["high", "after update", "omarchy-update", "ok"]);
-        let narrow = screen(&app, 150, 44);
-        assert_eq!([value(&narrow, "reboot"), value(&narrow, "snapshot")], ["after update", "omarchy"]);
-        assert!(find(&wide, "³UPDATES · 3 · 7.0 GiB download + 1 AUR").is_some());
     }
 
     #[test]
@@ -1370,24 +1538,33 @@ mod tests {
     }
 
     #[test]
-    fn windows_open_over_what_they_explain() {
-        let now = Instant::now();
-        let mut app = crowded_app(now);
-        app.tile = Some(0);
+    fn windows_open_beside_what_they_explain() {
+        let mut app = crowded_app(Instant::now());
+        let at = |app: &App| {
+            let (buffer, scene) = render(app, 170, 50);
+            let window = scene.overlay.expect("a window");
+            let list = scene.lists.iter().position(|(_, rect)| *rect == window).expect("the window takes a list");
+            (list, rows_of(&buffer)[usize::from(window.y)].chars().skip(usize::from(window.x)).take(usize::from(window.width)).collect::<String>())
+        };
         app.overlay = true;
-        let rows = screen(&app, 358, 85);
-        assert!(rows[2].contains(":: PENDING"), "{}", rows[2]);
-        app.tile = None;
+        for (focus, list) in [(Pane::Updates, 1), (Pane::Problems, 2), (Pane::Events, 1)] {
+            app.focus = focus;
+            assert_eq!(at(&app).0, list, "{focus:?}");
+        }
         app.focus = Pane::Problems;
         app.select(Pane::Problems, 3);
-        app.overlay = false;
-        let (_, scene) = render(&app, 358, 85, app.started + Duration::from_secs(60));
-        let row = scene.chosen[1].expect("selected problem drawn");
         app.overlay = true;
         let name = app.visible_problems()[3].name().to_string();
-        let rows = screen(&app, 358, 85);
-        let (_, y) = find(&rows, &format!(":: {name}")).expect("problem window");
-        assert_eq!(y, row.y - 1);
+        assert!(at(&app).1.starts_with(&name), "{name}: {:?}", at(&app));
+        for (tile, list) in [(0, 0), (1, 0), (2, 1), (3, 1), (4, 2), (5, 2)] {
+            app.tile = Some(tile);
+            assert_eq!(at(&app).0, list, "tile {tile}");
+        }
+        app.tile = None;
+        for (part, list) in stage::PARTS.into_iter().zip([0, 0, 2, 2]) {
+            app.part = Some(part);
+            assert_eq!(at(&app).0, list, "part {part}");
+        }
     }
 
     #[test]
@@ -1401,42 +1578,16 @@ mod tests {
         app.anatomy.as_mut().unwrap().reboot_requested = true;
         let lines = window(&app);
         assert!(lines.iter().any(|line| line.contains("pending · requested by Omarchy")), "{lines:?}");
-        app.overlay = false;
         app.tile = None;
-        assert!(screen(&app, 271, 60).iter().any(|row| row.contains("reboot") && row.contains("pending")));
         app.part = Some(0);
-        app.overlay = true;
         let lines = window(&app);
         assert!(lines.iter().any(|line| line.contains("reboot") && line.contains("pending · requested by Omarchy")), "{lines:?}");
     }
 
     #[test]
-    fn an_open_window_measures_its_rows_once() {
-        let mut app = demo_at(60_000);
-        let at = app.started + Duration::from_secs(60);
-        app.overlay = true;
-        render(&app, 271, 60, at);
-        let measured = app.window_tall.borrow().clone();
-        assert!(!measured.is_empty());
-        let shape = *measured.keys().next().unwrap();
-        app.window_tall.borrow_mut().insert(shape, 7);
-        render(&app, 271, 60, at);
-        assert_eq!(app.window_tall.borrow().get(&shape), Some(&7));
-        app.apply(source::Event::Activity { line: "pacman upgraded tool".to_string() }, at);
-        assert_eq!(app.window_tall.borrow().get(&shape), Some(&7));
-        app.apply(stage("news", json!({"news": [], "news_check_failed": false})), at);
-        assert!(app.window_tall.borrow().is_empty());
-        render(&app, 271, 60, at);
-        assert!(!app.window_tall.borrow().is_empty());
-        app.overlay = false;
-        render(&app, 271, 60, at);
-        assert!(app.window_tall.borrow().is_empty());
-    }
-
-    #[test]
     fn windows_stay_where_they_open() {
-        let sizes = [(271, 60), (220, 55), (170, 50), (150, 44)];
-        let place = |app: &App, w: u16, h: u16| render(app, w, h, app.started + Duration::from_secs(60)).1.overlay.expect("window drawn");
+        let sizes = [(271, 58), (170, 50), (150, 44), (80, 24)];
+        let place = |app: &App, w: u16, h: u16| render(app, w, h).1.overlay.expect("window drawn");
         let now = Instant::now();
         let mut app = App::new(false, false, now);
         let source = |k: usize| json!({"kind": "journal", "subject": format!("/usr/bin/tool-{k}"), "count": 1, "package": ""});
@@ -1450,31 +1601,11 @@ mod tests {
             assert!(rects.windows(2).all(|pair| pair[0] == pair[1]), "{w}x{h}: {rects:?}");
         }
         let mut app = demo_at(60_000);
-        app.overlay = true;
-        for (w, h) in sizes {
-            let tops: Vec<_> = (0..6).map(|tile| { app.tile = Some(tile); place(&app, w, h).y }).collect();
-            assert!(tops.windows(2).all(|pair| pair[0] == pair[1]), "{w}x{h} tiles: {tops:?}");
-        }
-        app.tile = None;
-        for (w, h) in sizes {
-            let tops: Vec<_> = (0..7).map(|part| { app.part = Some(part); place(&app, w, h).y }).collect();
-            assert!(tops.windows(2).all(|pair| pair[0] == pair[1]), "{w}x{h} parts: {tops:?}");
-        }
-        app.part = None;
-        for pane in [Pane::Updates, Pane::Problems, Pane::Events] {
+        for pane in Pane::ALL {
             app.focus = pane;
             for (w, h) in sizes {
-                app.select(pane, 2);
-                app.overlay = false;
-                render(&app, w, h, app.started + Duration::from_secs(60));
-                assert!(app.window_top.get().is_none());
-                app.overlay = true;
-                let first = place(&app, w, h);
-                for row in 0..app.rows(pane) as isize {
-                    app.select(pane, row);
-                    let rect = place(&app, w, h);
-                    assert_eq!((rect.x, rect.y), (first.x, first.y), "{pane:?} {w}x{h} row {row}");
-                }
+                let rects: Vec<_> = (0..app.rows(pane) as isize).map(|row| { app.select(pane, row); app.overlay = true; place(&app, w, h) }).collect();
+                assert!(rects.windows(2).all(|pair| pair[0] == pair[1]), "{pane:?} {w}x{h}: {rects:?}");
             }
         }
     }
@@ -1490,23 +1621,7 @@ mod tests {
         assert!(find(&rows, "14:00:00").is_some());
         assert!(!rows.iter().any(|row| row.contains("following")), "the feed is not live yet");
         app.apply(source::Event::Result {}, now);
-        assert!(screen(&app, 150, 44).iter().any(|row| row.contains("LIVE EVENTS · following")));
-    }
-
-    #[test]
-    fn the_map_shows_the_position_too() {
-        let app = crowded_app(Instant::now());
-        assert!(screen(&app, 358, 85).iter().any(|row| row.contains("1 of 450")));
-    }
-
-    #[test]
-    fn the_map_head_line_calls_a_rebuild_a_rebuild() {
-        let now = Instant::now();
-        let mut app = crowded_app(now);
-        app.apply(stage("updates", json!({"updates": [{"name": "mesa", "old": "1:25.2.4-1", "new": "1:25.2.4-2", "source": "repo", "bump": "rebuild", "risk": "low"}]})), now);
-        let rows = screen(&app, 358, 85);
-        assert!(rows.iter().any(|row| row.contains("▸ mesa  1:25.2.4 rebuild · low")));
-        assert!(!rows.iter().any(|row| row.contains("1:25.2.4 → 1:25.2.4")));
+        assert!(screen(&app, 150, 44).iter().any(|row| row.contains("LIVE EVENTS") && row.contains("following")));
     }
 
     #[test]
@@ -1517,46 +1632,41 @@ mod tests {
         assert_eq!(problem_part("journal", "kernel", ""), Subsystem::Kernel);
         assert_eq!(problem_part("crash", "/usr/bin/Hyprland", "hyprland"), Subsystem::Compositor);
         assert_eq!(Subsystem::Apps.label(), "other");
-        let rows = screen(&system_app(Instant::now()), 358, 85);
-        assert!(find(&rows, " 2  other").is_some() || find(&rows, " 2 other").is_some(), "badge counts the unowned problem");
     }
 
     #[test]
-    fn the_eye_takes_the_room_of_hidden_lists() {
-        let now = Instant::now();
-        let mut app = crowded_app(now);
-        let eye = |app: &App, width: u16, height: u16| render(app, width, height, now).1.placements.iter().find_map(|placement| matches!(placement.picture, page::Picture::Eye(_)).then_some(placement.rect)).expect("eye drawn");
-        assert_eq!(eye(&app, 358, 85).height, 20);
+    fn the_eye_sits_in_the_middle_of_the_room_of_hidden_lists() {
+        let mut app = crowded_app(Instant::now());
+        let eye = |app: &App| page(app, 358, 85).1.eye.expect("eye drawn");
+        let middle = |eye: ratatui::layout::Rect| f32::from(eye.y) + f32::from(eye.height) / 2.0;
+        let beside = eye(&app);
         app.visible = [true, true, false, false, false];
-        let grown = eye(&app, 358, 85);
-        assert_eq!(grown.height, 40);
-        assert!(grown.y > 16 && grown.bottom() < 84, "{grown:?}");
-        assert_eq!(eye(&app, 170, 50).height, 15);
-        app.visible = [false, true, false, false, false];
-        assert_eq!(eye(&app, 358, 85).height, 40);
+        let alone = eye(&app);
+        assert!(alone.width.abs_diff(beside.width) <= 1 && alone.height.abs_diff(beside.height) <= 1, "{beside:?} {alone:?}");
+        assert!(middle(alone) > middle(beside) + 5.0 && alone.bottom() < 83, "{beside:?} {alone:?}");
     }
 
     #[test]
-    fn the_subsystems_are_a_stop_between_tiles_and_lists() {
+    fn the_panels_are_a_stop_between_tiles_and_lists() {
         let mut app = crowded_app(Instant::now());
         press(&mut app, &[KeyCode::BackTab]);
-        assert_eq!(app.part, Some(0));
-        assert!(screen(&app, 358, 85).iter().any(|row| row.contains("←→ part")));
+        assert_eq!(app.part, Some(stage::PARTS[0]));
+        assert!(screen(&app, 220, 55).iter().any(|row| row.contains("←→ part")));
         press(&mut app, &[KeyCode::Left]);
-        assert_eq!(app.part, Some(6));
+        assert_eq!(app.part, Some(stage::PARTS[3]));
         press(&mut app, &[KeyCode::Right, KeyCode::Right]);
-        assert_eq!(app.part, Some(1));
+        assert_eq!(app.part, Some(stage::PARTS[1]));
         press(&mut app, &[KeyCode::Enter]);
         assert!(app.overlay);
-        assert!(screen(&app, 358, 85).iter().any(|row| row.contains(":: graphics")));
+        assert!(screen(&app, 220, 55).iter().any(|row| row.contains("RAM · PROGRAMS")));
         press(&mut app, &[KeyCode::Right]);
-        assert_eq!((app.overlay, app.part), (true, Some(2)));
+        assert_eq!((app.overlay, app.part), (true, Some(stage::PARTS[2])));
         press(&mut app, &[KeyCode::Esc]);
-        assert_eq!((app.overlay, app.part), (false, Some(2)));
+        assert_eq!((app.overlay, app.part), (false, Some(stage::PARTS[2])));
         press(&mut app, &[KeyCode::Tab]);
         assert_eq!((app.part, app.focus), (None, Pane::Updates));
         press(&mut app, &[KeyCode::BackTab, KeyCode::BackTab, KeyCode::Tab]);
-        assert_eq!((app.tile, app.part), (None, Some(2)));
+        assert_eq!((app.tile, app.part), (None, Some(stage::PARTS[2])));
         press(&mut app, &[KeyCode::Char('2')]);
         assert_eq!(app.part, None);
     }
@@ -1567,14 +1677,9 @@ mod tests {
         let mut app = system_app(now);
         app.part = Some(0);
         app.overlay = true;
-        let rows = screen(&app, 358, 85);
-        assert!(find(&rows, ":: kernel").is_some());
-        assert!(find(&rows, "after this update · kernel 7.2.5-3 → 7.2.8-9").is_some());
-        assert!(find(&rows, "linux-omarchy  7.2.5 → 7.2.8").is_some());
-        app.part = Some(6);
-        let rows = screen(&app, 358, 85);
-        assert!(find(&rows, "1,915 × error · /usr/bin/conmon").is_some());
-        assert!(find(&rows, "3 × error · hancore").is_some());
+        let lines = window(&app);
+        assert_eq!(lines[0], "CPU  ·  KERNEL");
+        assert!(lines.iter().any(|line| line.contains("after this update · kernel 7.2.5-3 → 7.2.8-9")), "{lines:?}");
     }
 
     #[test]
@@ -1584,9 +1689,9 @@ mod tests {
         app.focus = Pane::Problems;
         app.select(Pane::Problems, 1);
         app.overlay = true;
-        let rows = screen(&app, 358, 85);
+        let rows = screen(&app, 220, 55);
         assert!(find(&rows, "the journal has no program path for it").is_some());
-        assert!(find(&rows, "kind          error").is_some());
+        assert!(window(&app).contains(&"kind          error".to_string()));
         for gone in ["owner         unknown", "not a verified fix"] {
             assert!(!rows.iter().any(|row| row.contains(gone)), "{gone} shown");
         }
@@ -1639,7 +1744,7 @@ mod tests {
         app.tile = None;
         app.part = Some(0);
         assert_eq!(press(&mut app, &[KeyCode::Char('c')]), Action::Copy);
-        assert!(page::overlay_text(&app, &pal).unwrap().starts_with("kernel\nrunning       6.17.2-arch1-1\n"));
+        assert!(page::overlay_text(&app, &pal).unwrap().starts_with("CPU  ·  KERNEL\nrunning       6.17.2-arch1-1\n"));
     }
 
     #[test]
@@ -1711,7 +1816,9 @@ mod tests {
         assert!(depends.starts_with("depends on    24 · aquamarine, cairo, glslang"), "{depends}");
         assert!(!depends.contains("hyprwire") && !depends.contains("mesa"), "a name listed above is not repeated: {depends}");
         assert_eq!(lines.join("\n").matches("libxcursor").count(), 1);
-        let rows = screen(&demo_detail("hyprland"), 271, 60);
+        let mut app = demo_detail("hyprland");
+        app.pictures = false;
+        let rows = screen(&app, 271, 60);
         assert!(rows.iter().any(|row| row.contains("depends on    24 · aquamarine, cairo, glslang, hyprcursor, hyprgraphics, hyprlang, + 16 more")), "{rows:#?}");
         let (x, y) = find(&rows, "required by   11 · hypridle").unwrap();
         assert!(rows[usize::from(y) + 1][..].chars().skip(usize::from(x) + 14).collect::<String>().starts_with("hyprpolkitagent, "), "the second row of names sits under the first");
@@ -1721,174 +1828,10 @@ mod tests {
     fn a_new_dependency_with_a_problem_keeps_the_problem_colour() {
         let app = demo_detail("quickshell");
         assert!(window(&app).iter().any(|line| line == "new deps      bluez · 36 × error · /usr/lib/bluetooth/bluetoothd"));
-        let (buffer, _) = render(&app, 170, 50, app.started + Duration::from_secs(60));
+        let (buffer, _) = render(&app, 170, 50);
         let rows: Vec<String> = (0..50u16).map(|y| (0..170u16).map(|x| buffer[(x, y)].symbol()).collect()).collect();
         let at = find(&rows, "bluez ·").expect("bluez is listed as a new dependency");
         assert_eq!(buffer[at].fg, palette::Palette::paper().teal);
-    }
-
-    fn demo_map(columns: u16, rows: u16) -> (u32, u32, ink::OrbitSpec) {
-        let now = Instant::now();
-        let mut app = App::new(true, false, now);
-        for (time, event) in demo_events() {
-            if time <= 26_000 {
-                app.apply(event, now + Duration::from_millis(time));
-            }
-        }
-        app.visible = [false, false, true, false, false];
-        app.focus = Pane::Updates;
-        let (_, scene) = render(&app, columns, rows, app.started + Duration::from_secs(60));
-        scene
-            .placements
-            .into_iter()
-            .find_map(|placement| match placement.picture {
-                page::Picture::Orbit(spec) => Some((u32::from(placement.rect.width) * 10, u32::from(placement.rect.height) * 21, *spec)),
-                _ => None,
-            })
-            .expect("the update map is drawn")
-    }
-
-    #[test]
-    fn the_map_links_end_at_the_ports_outside_the_dial() {
-        let (width, height, spec) = demo_map(170, 50);
-        assert_eq!(spec.links.iter().filter(|link| link.left).count(), 24);
-        let pal = palette::Palette::paper();
-        let with = ink::orbit(&spec, &pal, width, height, 21.0).unwrap();
-        let without = ink::orbit(&ink::OrbitSpec { links: Vec::new(), ..spec }, &pal, width, height, 21.0).unwrap();
-        let (cx, cy) = (width as f32 / 2.0, height as f32 / 2.0);
-        let radius = ink::dial(width as f32, height as f32, 1.0);
-        let changed: Vec<f32> = with
-            .pixels()
-            .iter()
-            .zip(without.pixels())
-            .enumerate()
-            .filter(|(_, (a, b))| a != b)
-            .map(|(index, _)| (((index as u32 % width) as f32 - cx).powi(2) + ((index as u32 / width) as f32 - cy).powi(2)).sqrt())
-            .collect();
-        assert!(!changed.is_empty());
-        let inside = changed.iter().filter(|distance| **distance < radius * 1.08).count();
-        assert_eq!(inside, 0, "{inside} of {} link pixels inside the dial", changed.len());
-    }
-
-    #[test]
-    fn the_map_leaves_room_for_the_links() {
-        let pal = palette::Palette::paper();
-        for (columns, rows) in [(110, 36), (130, 40), (170, 50)] {
-            let (width, height, spec) = demo_map(columns, rows);
-            let with = ink::orbit(&spec, &pal, width, height, 21.0).unwrap();
-            let without = ink::orbit(&ink::OrbitSpec { links: Vec::new(), ..spec }, &pal, width, height, 21.0).unwrap();
-            let reach = with
-                .pixels()
-                .iter()
-                .zip(without.pixels())
-                .enumerate()
-                .filter(|(_, (a, b))| a != b)
-                .map(|(index, _)| index as u32 % width)
-                .filter(|x| *x < width / 2)
-                .max()
-                .unwrap();
-            assert!(reach >= 66, "the links reach only {reach} px into a {width} px map at {columns}x{rows}");
-        }
-    }
-
-    #[test]
-    fn the_map_labels_stay_inside_the_picture() {
-        let pal = palette::Palette::paper();
-        for (columns, rows) in [(92, 31), (130, 40), (170, 50)] {
-            let (width, height, spec) = demo_map(columns, rows);
-            let labelled = ink::orbit(&spec, &pal, width, height, 21.0).unwrap();
-            let bare = ink::orbit(&ink::OrbitSpec { sectors: spec.sectors.iter().map(|(_, count)| (String::new(), *count)).collect(), ..spec }, &pal, width, height, 21.0).unwrap();
-            let label: Vec<(u32, u32)> = labelled.pixels().iter().zip(bare.pixels()).enumerate().filter(|(_, (a, b))| a != b).map(|(index, _)| (index as u32 % width, index as u32 / width)).collect();
-            assert!(!label.is_empty());
-            let on_edge = label.iter().filter(|(x, y)| *x < 1 || *x + 1 >= width || *y < 1 || *y + 1 >= height).count();
-            assert_eq!(on_edge, 0, "{on_edge} label pixels on the edge at {columns}x{rows}");
-        }
-    }
-
-    fn draw_map(app: &App, motion: &Motion, now: Instant) -> (ink::OrbitSpec, String) {
-        let pal = palette::Palette::paper();
-        let mut terminal = Terminal::new(TestBackend::new(170, 50)).unwrap();
-        let mut scene = None;
-        terminal.draw(|frame| scene = Some(page::draw(frame, app, motion, &pal, now, (10, 21)))).unwrap();
-        let buffer = terminal.backend().buffer().clone();
-        let text = (0..50u16).map(|y| (0..170u16).map(|x| buffer[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>().join("\n");
-        let spec = scene
-            .unwrap()
-            .placements
-            .into_iter()
-            .find_map(|placement| match placement.picture {
-                page::Picture::Orbit(spec) => Some(*spec),
-                _ => None,
-            })
-            .expect("the update map is drawn");
-        (spec, text)
-    }
-
-    fn demo_until(millis: u64, start: Instant) -> App {
-        let mut app = App::new(true, true, start);
-        for (time, event) in demo_events() {
-            if time <= millis {
-                app.apply(event, start);
-            }
-        }
-        app.visible = [false, false, true, false, false];
-        app.focus = Pane::Updates;
-        app
-    }
-
-    #[test]
-    fn the_map_brings_new_updates_in_ring_by_ring() {
-        let start = Instant::now();
-        let mut app = demo_until(3_100, start);
-        let mut motion = Motion::new(true, start);
-        motion.step(&mut app, start, 0.0);
-        let (first, _) = draw_map(&app, &motion, start + Duration::from_millis(10));
-        assert!(!first.nodes.is_empty());
-        assert!(first.nodes.iter().all(|node| node.ring == 0 && node.faint), "{:?}", first.nodes);
-        let (settled, _) = draw_map(&app, &motion, start + Duration::from_secs(1));
-        assert_eq!(settled.nodes.len(), app.updates.len());
-        assert!(settled.nodes.iter().all(|node| !node.faint));
-    }
-
-    #[test]
-    fn a_new_selection_brings_its_names_in_from_the_ports() {
-        let start = Instant::now();
-        let mut app = demo_until(26_000, start);
-        let mut motion = Motion::new(true, start);
-        motion.step(&mut app, start, 0.0);
-        let later = start + Duration::from_secs(3);
-        app.select(Pane::Updates, 1);
-        motion.step(&mut app, later, 0.0);
-        let chosen = app.visible_updates()[1].name.clone();
-        let names = app.anatomy.as_ref().unwrap().deps[&chosen].depends_on.clone();
-        let shown = |after: Duration| {
-            let (_, text) = draw_map(&app, &motion, later + after);
-            names.iter().filter(|name| text.contains(&format!(" {name} "))).count()
-        };
-        let (early, full) = (shown(Duration::from_millis(20)), shown(Duration::from_secs(1)));
-        assert_eq!(full, names.len().min(23));
-        assert!(early < full / 2, "{early} of {full} names right after the selection");
-    }
-
-    #[test]
-    fn a_rescan_brings_the_map_names_in_again() {
-        let start = Instant::now();
-        let mut app = demo_until(26_000, start);
-        let mut motion = Motion::new(true, start);
-        motion.step(&mut app, start, 0.0);
-        let rescan = start + Duration::from_secs(5);
-        let anatomy = demo_events().into_iter().map(|(_, event)| event).find(|event| matches!(event, source::Event::Stage { stage, .. } if stage == "anatomy")).unwrap();
-        app.apply(anatomy, rescan);
-        motion.step(&mut app, rescan, 0.0);
-        let chosen = app.visible_updates()[0].name.clone();
-        let names = app.anatomy.as_ref().unwrap().deps[&chosen].depends_on.clone();
-        let shown = |after: Duration| {
-            let (_, text) = draw_map(&app, &motion, rescan + after);
-            names.iter().filter(|name| text.contains(&format!(" {name} "))).count()
-        };
-        let (early, full) = (shown(Duration::from_millis(20)), shown(Duration::from_secs(1)));
-        assert_eq!(full, names.len());
-        assert!(early < full / 2, "{early} of {full} names right after the rescan");
     }
 
     #[test]
@@ -1911,44 +1854,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn a_tile_that_waits_for_its_data_shows_no_dial() {
-        let start = Instant::now();
-        let mut app = App::new(false, true, start);
-        app.pictures = true;
-        let mut motion = Motion::new(true, start);
-        let lines: Vec<(u64, &str)> = include_str!("../demo.ndjson")
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .scan(0, |at, line| {
-                *at += serde_json::from_str::<Value>(line).unwrap()["_delay"].as_u64().unwrap_or(0);
-                Some((*at, line))
-            })
-            .collect();
-        let (mut next, mut waiting) = (0, 0);
-        for millis in (0..12_000).step_by(100) {
-            let now = start + Duration::from_millis(millis);
-            while next < lines.len() && lines[next].0 <= millis {
-                motion.push(serde_json::from_str(lines[next].1).unwrap(), lines[next].1, &mut app, now);
-                next += 1;
-            }
-            motion.step(&mut app, now, 0.1);
-            let mut terminal = Terminal::new(TestBackend::new(271, 60)).unwrap();
-            let mut scene = None;
-            terminal.draw(|frame| scene = Some(page::draw(frame, &app, &motion, &palette::Palette::labra(), now, (7, 17)))).unwrap();
-            let (buffer, scene) = (terminal.backend().buffer().clone(), scene.unwrap());
-            for y in 1..14 {
-                let line: String = (0..271).map(|x| buffer[(x, y)].symbol()).collect();
-                for (byte, _) in line.match_indices("checking…") {
-                    let x = line[..byte].chars().count() as u16;
-                    waiting += 1;
-                    assert!(!scene.placements.iter().any(|placement| placement.rect.contains((x, y).into())), "a dial under \"checking…\" at {x},{y} after {millis} ms");
-                }
-            }
-        }
-        assert!(waiting > 0, "no tile waited in the first 12 s of the demo");
     }
 
     #[test]
@@ -2022,30 +1927,6 @@ mod tests {
             }
         }
         assert!(first.iter().all(Option::is_some));
-    }
-
-    #[test]
-    fn an_idle_glance_at_the_map_lets_its_names_light_up() {
-        let start = Instant::now();
-        let mut app = demo_until(26_000, start);
-        let mut motion = Motion::new(true, start);
-        let mut now = start;
-        let mut glow = None;
-        while glow.is_none() && now < start + Duration::from_secs(60) {
-            now += Duration::from_millis(33);
-            motion.step(&mut app, now, 0.033);
-            if motion.map_glow(now).is_some() {
-                glow = Some(now);
-            }
-        }
-        let glow = glow.expect("an idle glance at the update list lights the names");
-        let pal = palette::Palette::paper();
-        let colours = |at: Instant| {
-            let mut terminal = Terminal::new(TestBackend::new(170, 50)).unwrap();
-            terminal.draw(|frame| drop(page::draw(frame, &app, &motion, &pal, at, (10, 21)))).unwrap();
-            terminal.backend().buffer().content().iter().map(|cell| cell.fg).collect::<std::collections::HashSet<_>>().len()
-        };
-        assert!(colours(glow + Duration::from_millis(300)) > colours(glow + Duration::from_secs(6)));
     }
 
     #[test]
@@ -2145,45 +2026,71 @@ mod tests {
     }
 
     #[test]
-    fn a_selected_part_keeps_its_problem_badge() {
-        let pal = palette::Palette::paper();
-        let now = Instant::now();
-        let mut app = App::new(true, false, now);
-        for (time, event) in demo_events() {
-            app.apply(event, now + Duration::from_millis(time));
-        }
-        app.enter_band();
-        let mut inside = 0;
-        for part in 0..app::Subsystem::ALL.len() {
-            app.part = Some(part);
-            let (buffer, _) = render(&app, 170, 50, now + Duration::from_secs(60));
-            for y in 0..50 {
-                for x in 2..168 {
-                    let cell = &buffer[(x, y)];
-                    if cell.fg != pal.page || cell.symbol() == " " {
-                        continue;
-                    }
-                    assert_ne!(cell.bg, pal.select, "part {part} at {x},{y}");
-                    if buffer[(x - 2, y)].bg == pal.select || buffer[(x + 2, y)].bg == pal.select {
-                        inside += 1;
-                    }
+    fn a_window_in_characters_shows_every_fact_at_every_size() {
+        let mut app = demo_at(30_000);
+        app.hardware = std::sync::Arc::new(hardware::Hardware::demo());
+        app.pictures = false;
+        app.overlay = true;
+        let squeezed = |text: &str| text.split_whitespace().collect::<String>();
+        let stops = (0..6).map(|tile| (Some(tile), None, Pane::Updates)).chain(stage::PARTS.into_iter().map(|part| (None, Some(part), Pane::Updates))).chain(Pane::ALL.into_iter().map(|pane| (None, None, pane)));
+        for (tile, part, pane) in stops {
+            (app.tile, app.part, app.focus) = (tile, part, pane);
+            for (width, height) in [(80, 24), (100, 30), (150, 44), (170, 50), (271, 58)] {
+                app.fit_page(page::page_for(&app, width, height, (10, 21)));
+                let shown = squeezed(&paged(&app, width, height));
+                assert!(!shown.contains('…'), "{tile:?} {part:?} {pane:?} {width}x{height}: {shown}");
+                let detail = stage::details(&app, usize::MAX, &palette::Palette::paper()).expect("a window");
+                for (name, value, _) in &detail.facts {
+                    let gone = name == "version" || value.contains(", ");
+                    assert!(gone || shown.contains(&squeezed(value)), "{tile:?} {part:?} {pane:?} {width}x{height}: {name} {value:?} missing in {shown}");
                 }
+                assert!(screen(&app, width, height).last().unwrap().contains("Esc close"), "{width}x{height}");
             }
         }
-        assert!(inside > 0);
     }
 
     #[test]
-    fn a_terminal_without_pictures_says_so_in_place_of_the_eye() {
-        let now = Instant::now();
-        let mut app = App::new(true, false, now);
-        for (time, event) in demo_events() {
-            app.apply(event, now + Duration::from_millis(time));
+    fn the_page_in_characters_names_only_keys_that_work() {
+        let mut app = demo_at(30_000);
+        for width in 80..=200 {
+            for focus in Pane::ALL {
+                app.focus = focus;
+                let keys = screen(&app, width, 40).pop().unwrap();
+                assert!(keys.contains("q quit") && !keys.contains("options"), "{width}: {keys}");
+            }
         }
-        let note = |app: &App| screen(app, 170, 50).iter().filter(|row| row.contains("this terminal shows no pictures") || row.contains("foot, kitty and Ghostty show the eye")).count();
-        assert_eq!(note(&app), 0);
-        app.pictures = false;
-        assert_eq!(note(&app), 2);
+    }
+
+    #[test]
+    fn nothing_in_the_page_in_characters_runs_into_its_neighbour() {
+        let mut app = crowded_app(Instant::now());
+        app.hardware = std::sync::Arc::new(hardware::Hardware::demo());
+        for width in (150..=260).step_by(7) {
+            let (buffer, scene) = render(&app, width, 50);
+            let rows = rows_of(&buffer);
+            for (_, at) in scene.lists.iter().skip(1) {
+                for y in at.y..at.bottom() {
+                    let gap: String = rows[usize::from(y)].chars().skip(usize::from(at.x) - 3).take(3).collect();
+                    assert!([" │ ", " │▏"].contains(&gap.as_str()) || gap.starts_with(" │"), "{width}: {gap:?} at row {y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_terminal_without_pictures_shows_the_same_values() {
+        let mut app = demo_at(30_000);
+        app.hardware = std::sync::Arc::new(hardware::Hardware::demo());
+        for (width, height) in [(80, 24), (100, 30), (170, 50), (358, 85)] {
+            let (buffer, scene) = render(&app, width, height);
+            let rows = rows_of(&buffer);
+            assert!(scene.placements.is_empty());
+            for value in ["14 updates", "51 crashes", "14 d  2 h", "3 sources", "61%", "REVIEW FIRST", "0.55.2-1 → 0.56.0-1"] {
+                assert!(find(&rows, value).is_some(), "{value:?} missing at {width}x{height}: {rows:#?}");
+            }
+            assert_eq!(["CPU", "RAM", "GPU", "NET"].iter().filter(|name| find(&rows, &format!("{name}  ")).is_some()).count(), if height > 24 { 4 } else { 0 }, "{width}x{height}");
+            assert!(!rows.iter().any(|row| row.contains("::") || row.contains('┌')), "{rows:#?}");
+        }
     }
 
     #[test]
@@ -2271,6 +2178,7 @@ mod tests {
         let mut app = App::new(false, true, started);
         app.theme.clone_from(&theme.name);
         app.pictures = std::env::var_os("RUMB_NO_PICTURES").is_none();
+        app.hardware = std::sync::Arc::new(hardware::Hardware::demo());
         if let Ok(panels) = std::env::var("RUMB_PANELS") {
             for (index, on) in panels.chars().enumerate().take(app.visible.len()) {
                 app.visible[index] = on == '1';
@@ -2313,6 +2221,7 @@ mod tests {
             }
             motion.step(&mut app, now, now.saturating_duration_since(last).as_secs_f32());
             last = now;
+            app.fit_page(page::page_for(&app, size.0, size.1, cell));
             if only.as_ref().is_none_or(|only| only.contains(&frame)) {
                 let begun = Instant::now();
                 write_frame(&dir, &format!("video-{frame:04}"), size, &app, &motion, &theme.palette, now, cell);
@@ -2376,9 +2285,7 @@ mod tests {
         assert!(lines.last().unwrap().ends_with("+ 221 more in the release notes"));
         app.overlay = false;
         let rows = screen(&app, 170, 50);
-        let (x, y) = find(&rows, "changes").unwrap();
-        assert!(rows[usize::from(y)].chars().skip(usize::from(x)).take_while(|c| *c != '│').collect::<String>().trim_end().ends_with(" 2"), "{rows:?}");
-        assert!(rows.iter().any(|row| row.contains("rc = release candidate")), "{rows:?}");
+        assert!(find(&rows, "4.5.0rc3").is_some(), "{rows:#?}");
     }
 
     #[test]
@@ -2391,8 +2298,8 @@ mod tests {
         assert!(lines.iter().any(|line| line.ends_with("pkg-07  1.0 → 1.1")) && !lines.iter().any(|line| line.contains("pkg-08")), "{lines:?}");
         assert!(lines.iter().any(|line| line.ends_with("+ 32 more packages")), "{lines:?}");
         for (w, h) in [(271, 60), (170, 50)] {
-            let rows = screen(&app, w, h).join("\n");
-            for text in ["The boot menu stays out of the way now.", "keys  ", "Super + Shift + T (Activity)", "starts recording", "+ 3 more in the release notes"] {
+            let rows = paged(&app, w, h);
+            for text in ["The boot menu stays out of the way now.", "already bound", "Super + Shift + T (Activity)", "starts recording", "+ 3 more in the release notes"] {
                 assert!(rows.contains(text), "{w}x{h}: missing {text}\n{rows}");
             }
         }
@@ -2421,30 +2328,20 @@ mod tests {
         let mut app = notes_app(json!({"releases": 1, "fixes": 91, "improvements": 58, "security": 13, "final": "4.5.0", "link": "https://omarchy.org/news/2026/11/omarchy-4-5/",
             "per_release": [{"tag": "4.5.0-rc3", "fixes": 91, "improvements": 58, "security": 13}], "titles": fixes, "security_titles": security,
             "breaking": breaking, "deprecations": deprecations, "more": 221, "keys": 11, "keys_taken": []}));
-        for (w, h) in [(271, 60), (220, 55), (170, 50), (150, 44)] {
-            let rows = screen(&app, w, h).join("\n");
-            for text in ["newest release candidate · 4.5.0 lists its", "https://omarchy.org/news/2026/11/omarchy-4-5/", "Tap any key.", "Change 10:", "none of the 11 new default keys is bound yet", "Replace old tool 4", "+ 223 more in the release notes", "Enter copy link"] {
-                assert!(rows.contains(text), "{w}x{h}: missing {text}\n{rows}");
+        for (w, h) in [(271, 58), (220, 55), (170, 50), (150, 44)] {
+            let rows = paged(&app, w, h);
+            for text in ["newest release candidate · 4.5.0 lists its", "https://omarchy.org/news/2026/11/omarchy-4-5/", "Tap any key.", "Change 10:", "none of the 11 new default keys is bound yet", "Replace old tool 4", "+ 223 more in the release notes"] {
+                assert!(rows.contains(text) || rows.replace(' ', "").contains(text), "{w}x{h}: missing {text}\n{rows}");
             }
+            assert!(!rows.contains('…'), "{w}x{h}\n{rows}");
+            assert!(screen(&app, w, h).last().unwrap().contains("Enter copy link"), "{w}x{h}");
             assert!(!rows.contains("Replace old tool 5") && !rows.contains("Harden part 0") && !rows.contains("Fix part 0"), "{w}x{h}\n{rows}");
         }
         app.overlay = false;
-        let rows = screen(&app, 271, 60).join("\n");
-        for text in ["from 4.5.0-rc3", "changes", "keys taken", "1 wedge ≤ 5 notes · release notes"] {
-            assert!(rows.contains(text), "missing {text}\n{rows}");
+        let rows = screen(&app, 271, 58);
+        for text in ["from 4.5.0-rc3", "91 fixes"] {
+            assert!(find(&rows, text).is_some(), "missing {text}\n{rows:#?}");
         }
-        let pal = palette::Palette::paper();
-        let (buffer, _) = render(&app, 271, 60, app.started + Duration::from_secs(60));
-        let tone = |name: &str| {
-            let lines = screen(&app, 271, 60);
-            let y = lines.iter().position(|line| line.contains(name)).unwrap();
-            let start = lines[y].chars().collect::<Vec<_>>().windows(name.chars().count()).position(|part| part.iter().collect::<String>() == name).unwrap();
-            let dot = buffer[(start as u16 - 2, y as u16)].fg;
-            let number = (start + name.chars().count()..271).map(|x| &buffer[(x as u16, y as u16)]).find(|cell| cell.symbol().chars().all(|ch| ch.is_ascii_digit())).unwrap().fg;
-            (dot, number)
-        };
-        assert_eq!(tone("security"), (pal.warn, pal.warn));
-        assert_eq!(tone("changes"), (pal.warn, pal.warn));
     }
 
     #[test]
@@ -2485,9 +2382,8 @@ mod tests {
         assert!(lines.iter().any(|line| line.ends_with("4.5.0 up to date")), "{lines:?}");
         assert!(lines.iter().any(|line| line.ends_with(&page("v4.5.0"))), "{lines:?}");
         for (w, h) in [(271, 60), (150, 44)] {
-            let rows = screen(&app, w, h);
-            assert!(rows.join("\n").contains(&page("v4.5.0")), "{w}x{h}");
-            assert!(rows.last().unwrap().contains("Enter copy link"), "{w}x{h}");
+            assert!(paged(&app, w, h).replace(' ', "").contains(&page("v4.5.0")), "{w}x{h}");
+            assert!(screen(&app, w, h).last().unwrap().contains("Enter copy link"), "{w}x{h}");
         }
         assert_eq!(app.omarchy_link(), Some(page("v4.5.0")));
         assert_eq!(press(&mut app, &[KeyCode::Enter]), Action::CopyLink);
@@ -2535,8 +2431,8 @@ mod tests {
         }
         assert!(!lines.iter().any(|line| line.contains("source") || line.contains("changes") || line.contains("keys  ")), "{lines:?}");
         app.overlay = false;
-        let rows = screen(&app, 271, 60).join("\n");
-        assert!(rows.contains("in 1 release") && rows.contains("1 wedge = 1 note · release notes") && !rows.contains("keys taken"), "{rows}");
+        let rows = screen(&app, 271, 58).join("\n");
+        assert!(rows.contains("in 1 release") && rows.contains("2 fixes") && !rows.contains("keys taken"), "{rows}");
     }
 
     #[test]
@@ -2623,14 +2519,16 @@ mod tests {
     }
 
     #[test]
-    fn a_part_window_says_which_update_may_fix_which_problem() {
+    fn a_problem_window_says_which_update_may_fix_it() {
         let mut app = demo_at(30_000);
-        app.part = Some(2);
+        app.focus = Pane::Problems;
         app.overlay = true;
-        let lines = window(&app);
-        assert!(lines[line_at(&lines, "hyprland  0.55.2 → 0.56.0")].ends_with("· may fix 42 × crash"));
-        assert!(lines[line_at(&lines, "42 × crash · /usr/bin/Hyprland") + 1].ends_with("hyprland → 0.56.0"));
-        assert!(lines[line_at(&lines, "2 × config · Hyprland config errors") + 1].ends_with("fix in the Hyprland config"));
+        for (kind, subject, line) in [("crash", "/usr/bin/Hyprland", "the owner has an update: hyprland 0.55.2 → 0.56.0"), ("config", "Hyprland config errors", "a configuration error, no package can fix it")] {
+            let index = app.visible_problems().iter().position(|problem| problem.kind == kind && problem.subject == subject).unwrap();
+            app.select(Pane::Problems, index as isize);
+            let lines = window(&app);
+            assert!(lines.iter().any(|shown| shown.contains(line)), "{line:?} missing in {lines:?}");
+        }
     }
 
     #[test]
@@ -2714,16 +2612,6 @@ mod tests {
     }
 
     #[test]
-    fn every_ring_has_a_free_row_above_it_as_below() {
-        let app = demo_at(30_000);
-        let (_, scene) = render(&app, 271, 60, app.started + Duration::from_secs(60));
-        let title_row = 2;
-        for placement in scene.placements.iter().filter(|placement| matches!(placement.picture, page::Picture::Ring(_))) {
-            assert_eq!(placement.rect.y, title_row + 2, "one free row between the title and the ring");
-        }
-    }
-
-    #[test]
     fn a_problem_window_says_when_it_first_showed_and_what_changed_before() {
         let mut app = demo_at(30_000);
         app.focus = Pane::Problems;
@@ -2736,27 +2624,10 @@ mod tests {
     }
 
     #[test]
-    fn the_paging_keys_show_only_where_a_list_has_more_than_one_page() {
-        let mut app = demo_at(40_000);
-        let keys = |app: &App| screen(app, 271, 60).last().unwrap().clone();
-        app.focus = Pane::Events;
-        assert!(keys(&app).contains("PgUp/PgDn"), "{}", keys(&app));
-        app.focus = Pane::Updates;
-        assert!(!keys(&app).contains("PgUp/PgDn"), "{}", keys(&app));
-        app.visible = [false, false, true, false, false];
-        let (_, scene) = render(&app, 271, 60, app.started + Duration::from_secs(60));
-        app.map_fits = scene.map_fits;
-        assert!(app.map_fits);
-        assert!(!keys(&app).contains("PgUp/PgDn"));
-        press(&mut app, &[KeyCode::PageDown]);
-        assert_eq!(app.lists[0].selected, 0);
-    }
-
-    #[test]
     fn an_old_dependency_with_a_problem_is_not_marked_as_a_risk_of_the_update() {
         let mut app = demo_detail("quickshell");
         app.anatomy.as_mut().unwrap().deps.get_mut("quickshell").unwrap().depends_on.insert(0, "dbus-broker".into());
-        let (buffer, scene) = render(&app, 170, 50, app.started + Duration::from_secs(60));
+        let (buffer, scene) = render(&app, 170, 50);
         let window = scene.overlay.expect("a detail window");
         let rows: Vec<String> = (window.y..window.bottom()).map(|y| (window.x..window.right()).map(|x| buffer[(x, y)].symbol()).collect()).collect();
         let at = |text: &str| find(&rows, text).map(|(x, y)| (window.x + x, window.y + y)).unwrap_or_else(|| panic!("{text} missing in the window"));
@@ -2776,11 +2647,6 @@ mod tests {
         let app = demo_detail("mesa");
         let lines = window(&app);
         assert!(lines.iter().any(|line| line == "may fix       7 × crash · /usr/lib/chromium/chromium · crashed in libgallium-25.2.4-arch1.1.so"), "{lines:?}");
-        let (_, _, spec) = demo_map(271, 60);
-        let mesa = app.visible_updates().iter().position(|update| update.name == "mesa").unwrap();
-        let ffmpeg = app.visible_updates().iter().position(|update| update.name == "ffmpeg").unwrap();
-        assert_eq!(spec.nodes.len(), app.visible_updates().len());
-        assert!(spec.nodes[mesa].fixes && !spec.nodes[ffmpeg].fixes);
         let wayland = demo_detail("hyprland");
         assert!(!window(&wayland).iter().any(|line| line.contains("crashed in")), "wayland has no update, so the Hyprland crash stays with hyprland");
     }
@@ -2815,27 +2681,27 @@ mod tests {
 
     #[test]
     fn the_updates_title_counts_the_updates_without_a_download_size() {
-        let app = demo_at(30_000);
+        let mut app = demo_at(30_000);
         assert_eq!(app.checked_sources, ["repo", "aur", "flatpak", "mise"]);
-        assert!(screen(&app, 271, 60).iter().any(|row| row.contains("³UPDATES · 14 · 390 MiB download + 2 AUR + 2 Flatpak + 2 mise")));
+        assert!(find(&screen(&app, 271, 58), "1 / 14 · 2 AUR · 2 Flatpak · 2 mise").is_some());
         let mut older = App::new(true, false, Instant::now());
         older.apply(stage("updates", json!({"updates": [{"name": "yay", "old": "12.5.2-1", "new": "12.5.3-1", "source": "aur", "bump": "patch", "risk": "low"}]})), Instant::now());
         assert!(older.checked_sources.is_empty(), "an older scanner sends no checked sources");
-        let narrow = screen(&app, 150, 44);
-        let title = narrow.iter().find(|row| row.contains("³UPDATES")).unwrap();
-        assert!(title.contains("³UPDATES · 14 · 390 MiB download + 2 AUR ") && !title.contains("AUR +"), "{title:?}");
+        app.select(Pane::Updates, 9);
+        let rows = screen(&app, 80, 24);
+        assert!(find(&rows, "10 / 14").is_some() && find(&rows, "AUR").is_none(), "{rows:#?}");
     }
 
     #[test]
-    fn the_update_map_says_why_it_is_empty() {
+    fn the_update_list_says_why_it_is_empty() {
         let mut app = App::new(true, false, Instant::now());
-        app.visible = [false, false, true, false, false];
         app.apply(stage("updates", json!({"updates": []})), Instant::now());
-        assert!(screen(&app, 99, 35).iter().any(|row| row.contains("│ nothing pending ")));
         let mut filtered = demo_at(30_000);
-        filtered.visible = [false, false, true, false, false];
         filtered.lists[0].filter = "zzz".into();
-        assert!(screen(&filtered, 99, 35).iter().any(|row| row.contains("│ no match ")));
+        for (width, height) in [(99, 35), (170, 50)] {
+            assert!(find(&screen(&app, width, height), "nothing pending").is_some());
+            assert!(find(&screen(&filtered, width, height), "no match").is_some());
+        }
     }
 
     #[test]
@@ -2853,8 +2719,6 @@ mod tests {
     #[test]
     fn the_checks_name_programs_to_restart_and_config_files_that_wait() {
         let mut app = demo_at(30_000);
-        let row = |app: &App, name: &str| screen(app, 271, 60).into_iter().find(|row| row.contains(name)).unwrap_or_default();
-        assert!(row(&app, " restart ").contains("3 programs") && row(&app, " configs ").contains("5 waiting"));
         app.tile = Some(5);
         app.overlay = true;
         let lines = window(&app);
@@ -2877,15 +2741,8 @@ mod tests {
         let anatomy = app.anatomy.as_mut().unwrap();
         anatomy.stale_programs = None;
         anatomy.config_files = None;
-        app.overlay = false;
-        assert!(row(&app, " restart ").is_empty() && row(&app, " configs ").is_empty(), "an older scanner sends neither, so the rows stay away");
-    }
-
-    #[test]
-    fn the_checks_legend_says_what_a_wedge_and_its_length_mean() {
-        let app = demo_at(30_000);
-        assert!(screen(&app, 271, 60).iter().any(|row| row.contains("│ 1 wedge = 1 row · length ● act ● look ● ok    │")));
-        assert!(screen(&app, 358, 85).iter().any(|row| row.contains(" 1 wedge = 1 row · length ● act ● look ● ok ")));
+        let lines = window(&app);
+        assert!(!lines.iter().any(|line| line.starts_with("restart") || line.starts_with("configs")), "an older scanner sends neither, so the rows stay away: {lines:?}");
     }
 
     #[test]
@@ -2926,24 +2783,6 @@ mod tests {
         for line in ["first seen    10-21 14:38", "owner changed 10-21 · upgraded systemd  261.2 → 262", "go back       261.2-1 not in a package cache"] {
             assert!(lines.iter().any(|shown| shown == line), "{line:?} missing in {lines:?}");
         }
-    }
-
-    #[test]
-    fn every_mark_in_the_tiles_and_the_update_list_has_a_legend() {
-        let app = demo_at(30_000);
-        let rows = screen(&app, 271, 60);
-        for text in ["│ 1 wedge = 1 update · length = risk ", "│ sorted by risk · ● = the package has a problem "] {
-            assert!(rows.iter().any(|row| row.contains(text)), "{text:?} missing");
-        }
-        let value = |key: &str| rows.iter().find_map(|row| row.split_once(key).map(|(_, rest)| rest.split('│').next().unwrap_or_default().trim().to_string()));
-        assert_eq!(value("● chromium").as_deref(), Some("7"));
-        assert_eq!(value("● others").as_deref(), Some(""), "the grey key has no number: the numbers above are records");
-        let mut calm = demo_at(30_000);
-        calm.problems.retain(|problem| problem.status != "possibly-fixed");
-        calm.problems.iter_mut().for_each(|problem| problem.package.clear());
-        let rows = screen(&calm, 271, 60);
-        assert!(rows.iter().any(|row| row.contains("no owner has one")) && !rows.iter().any(|row| row.contains("● others")), "no grey key without a teal one to set it apart");
-        assert!(rows.iter().any(|row| row.contains("│ sorted by risk ")) && !rows.iter().any(|row| row.contains("package has a problem")), "no marker, no legend for it");
     }
 
     #[test]
