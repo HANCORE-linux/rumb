@@ -32,7 +32,7 @@ The screen follows these rules:
 - Every text is data, a legend or a key hint. No filler.
 - A value that is not known yet stays empty. Nothing is guessed.
 - Each fact appears once per screen. A detail window adds information instead of repeating what is visible.
-- Colour is a signal only: red means act, yellow means look, the theme accent means problem, green means "belongs to the selected update". Everything else is neutral.
+- Colour is a signal only: red means act, yellow means look, the theme accent means problem, green means ok or "in this update". Everything else is neutral.
 - Text keeps a contrast of at least 4.5:1 in every bundled theme.
 - UI text is English, with accurate terms, units and plurals.
 
@@ -40,17 +40,21 @@ The screen follows these rules:
 
 - **Read-only.** rumb and `rumb-scan` never ask for root and never change the system. A test fails if the sources name sudo, pkexec, doas, su or run0, or let `checkupdates` download.
 - **Plain Arch first.** Omarchy, Hyprland, nvidia, snapper, AUR helpers, Flatpak and mise are optional. Check that a tool exists before using it, and leave a value empty when it cannot be read.
-- **Facts only.** Every number on screen comes from a command that rumb ran.
+- **Facts only.** Every number on screen comes from a command that rumb ran or from what the kernel reports in `/proc` and `/sys`.
 
 ## Where things are
 
 | Path | What |
 |---|---|
 | `bin/rumb-scan` | the scanner (bash): a text report, `--json`, or a stream of events for the dashboard |
-| `tui/src/app.rs` | the data from the scanner |
-| `tui/src/page.rs` | layout and drawing |
+| `tui/src/app.rs` | the data from the scanner, focus and keys |
+| `tui/src/hardware.rs` | load, memory, graphics and network, read once a second |
+| `tui/src/page.rs` | the choice of the page and the text of the windows |
+| `tui/src/stage.rs` | layout of the page in images |
+| `tui/src/plain.rs` | the page in characters, for terminals without images |
+| `tui/src/tiles.rs`, `tui/src/panels.rs`, `tui/src/eye.rs` | the pictures: tiles, lists and windows, hardware, eye |
+| `tui/src/canvas.rs`, `tui/src/ink.rs` | drawing surface, lines and letters |
 | `tui/src/motion.rs` | animation, the gaze of the eye, the pupil text |
-| `tui/src/ink.rs` | the pictures: eye, icons, graphs |
 | `tui/src/pictures.rs`, `tui/src/sixel.rs` | image output for the terminal |
 | `tui/src/export.rs` | the Markdown report (key `e`) |
 | `tui/demo.ndjson` | the demo stream |

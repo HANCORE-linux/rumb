@@ -34,6 +34,31 @@ impl Update {
     }
 }
 
+/// What a window shows: the list and its row, or the tile or part, and the day.
+type Shown = (Pane, usize, Option<usize>, Option<usize>, Option<usize>);
+
+/// How the page is laid out in the terminal.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Page {
+    /// The eye between the panels.
+    #[default]
+    Eye,
+    /// The values as lines above one list, for small windows; `panels` when those of the hardware are among them.
+    Lines { panels: bool },
+    /// Characters only, for terminals without pictures; a `wide` page has tiles, panels and all lists.
+    Text { wide: bool, panels: bool },
+}
+
+impl Page {
+    /// Whether the values of the hardware are on the page.
+    pub fn panels(self) -> bool {
+        match self {
+            Page::Eye => true,
+            Page::Lines { panels } | Page::Text { panels, .. } => panels,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Subsystem {
     Kernel,
@@ -131,8 +156,6 @@ pub struct Deps {
     pub depends_on: Vec<String>,
     #[serde(default)]
     pub required_names: Vec<String>,
-    #[serde(default)]
-    pub version: String,
     #[serde(default)]
     pub added: Vec<String>,
     #[serde(default)]
@@ -252,10 +275,6 @@ pub struct Problem {
 }
 
 impl Problem {
-    pub fn part(&self) -> Subsystem {
-        problem_part(&self.kind, &self.subject, &self.package)
-    }
-
     pub fn name(&self) -> &str {
         if self.kind == "journal" && self.subject == "kernel" {
             return "kernel";
@@ -419,13 +438,12 @@ pub enum Severity {
     Neutral,
 }
 
+#[cfg_attr(test, derive(Clone))]
 pub struct Step {
     pub label: String,
     pub started: Instant,
     pub ended: Option<Instant>,
 }
-
-pub type WindowShape = (Pane, bool, bool, u16, u16, usize);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Pane {
@@ -456,6 +474,7 @@ pub enum Source {
     Pacman,
 }
 
+#[cfg_attr(test, derive(Clone))]
 pub struct EventLine {
     pub at: Instant,
     pub clock: String,
@@ -470,6 +489,7 @@ pub struct EventLine {
 }
 
 #[derive(Default)]
+#[cfg_attr(test, derive(Clone))]
 pub struct ListState {
     pub selected: usize,
     pub filter: String,
@@ -477,14 +497,13 @@ pub struct ListState {
 
 pub const MAX_EVENTS: usize = 10_000;
 pub const DILATE: Duration = Duration::from_millis(360);
+/// The options close by themselves after this time without a key.
+const UNUSED: Duration = Duration::from_secs(10);
 
-pub fn ease_out_cubic(t: f64) -> f64 {
-    let t = t.clamp(0.0, 1.0);
-    1.0 - (1.0 - t).powi(3)
-}
-
+#[cfg_attr(test, derive(Clone))]
 pub struct App {
     pub demo: bool,
+    #[cfg(test)]
     pub started: Instant,
     pub stages: [StageState; 4],
     pub stage_done_at: [Option<Instant>; 4],
@@ -509,12 +528,12 @@ pub struct App {
     pub preflight: Option<Preflight>,
     pub anatomy: Option<Anatomy>,
     pub anatomy_at: Option<Instant>,
+    pub hardware: std::sync::Arc<crate::hardware::Hardware>,
+    pub hardware_at: Option<Instant>,
     pub journal_live: usize,
     pub events: Vec<EventLine>,
     pub event_at: Option<Instant>,
     pub start_at: Option<Instant>,
-    pub window_top: std::cell::Cell<Option<(Pane, u16)>>,
-    pub window_tall: std::cell::RefCell<HashMap<WindowShape, u16>>,
     pub transaction: Option<(Instant, Option<Instant>)>,
     pub applied: Vec<(Update, Instant)>,
     pub applied_total: usize,
@@ -527,6 +546,8 @@ pub struct App {
     pub overlay: bool,
     pub options: bool,
     pub options_from: (f32, Option<Instant>),
+    /// When a key last did something in the options.
+    pub options_used: Instant,
     pub theme_filter: String,
     pub theme: String,
     pub tile: Option<usize>,
@@ -534,9 +555,14 @@ pub struct App {
     pub last_tile: usize,
     pub part: Option<usize>,
     pub last_part: usize,
-    pub updates_map: bool,
-    pub map_fits: bool,
     pub page_fits: bool,
+    pub page: Page,
+    /// The list that shows when problems and events share a place.
+    pub beside: Pane,
+    /// The window that is open, its first line, and how many are left below it.
+    pub window_of: std::cell::Cell<Option<Shown>>,
+    pub window_row: std::cell::Cell<usize>,
+    pub window_more: std::cell::Cell<usize>,
     pub pictures: bool,
     pub follow: bool,
     pub status: Option<(String, bool, Instant)>,
@@ -551,6 +577,7 @@ impl App {
     pub fn new(demo: bool, animate: bool, now: Instant) -> Self {
         App {
             demo,
+            #[cfg(test)]
             started: now,
             stages: [StageState::Waiting; 4],
             stage_done_at: [None; 4],
@@ -575,12 +602,12 @@ impl App {
             preflight: None,
             anatomy: None,
             anatomy_at: None,
+            hardware: std::sync::Arc::default(),
+            hardware_at: None,
             journal_live: 0,
             events: Vec::new(),
             event_at: None,
             start_at: None,
-            window_top: std::cell::Cell::new(None),
-            window_tall: std::cell::RefCell::default(),
             transaction: None,
             applied: Vec::new(),
             applied_total: 0,
@@ -593,6 +620,7 @@ impl App {
             overlay: false,
             options: false,
             options_from: (0.0, None),
+            options_used: now,
             theme_filter: String::new(),
             theme: String::new(),
             tile: None,
@@ -600,9 +628,12 @@ impl App {
             last_tile: 0,
             part: None,
             last_part: 0,
-            updates_map: true,
-            map_fits: false,
             page_fits: true,
+            page: Page::Eye,
+            beside: Pane::Problems,
+            window_of: std::cell::Cell::new(None),
+            window_row: std::cell::Cell::new(0),
+            window_more: std::cell::Cell::new(0),
             pictures: true,
             follow: true,
             status: None,
@@ -615,9 +646,6 @@ impl App {
     }
 
     pub fn apply(&mut self, event: Event, now: Instant) {
-        if !matches!(event, Event::Activity { .. } | Event::Journal { .. }) {
-            self.window_tall.get_mut().clear();
-        }
         match event {
             Event::Start { last_upgrade, problems_since, now: scan_time, omarchy, last_upgraded } => {
                 self.start_at.get_or_insert(now);
@@ -1023,7 +1051,7 @@ impl App {
         if self.visible[0] {
             order.push(Stop::Tiles);
         }
-        if self.visible[1] {
+        if self.visible[1] && self.page.panels() {
             order.push(Stop::Band);
         }
         order.extend(Pane::ALL.into_iter().filter(|pane| self.visible[pane.panel()]).map(Stop::List));
@@ -1053,19 +1081,6 @@ impl App {
                 self.leave_band();
                 self.focus = pane;
             }
-        }
-    }
-
-    pub fn press_panel(&mut self, panel: usize) {
-        let updates = Pane::Updates.panel();
-        if panel == updates && self.visible[panel] && self.updates_map && self.map_fits {
-            self.updates_map = false;
-            return;
-        }
-        let hiding = self.visible[panel];
-        self.toggle(panel);
-        if panel == updates && hiding {
-            self.updates_map = true;
         }
     }
 
@@ -1106,12 +1121,24 @@ impl App {
     }
 
     pub fn eye_shown(&self) -> bool {
-        self.visible[1] && self.pictures && self.page_fits
+        self.visible[1] && self.page_fits && self.page == Page::Eye
     }
 
-    pub fn fit_page(&mut self, fits: bool) {
-        self.page_fits = fits;
-        if self.options && !self.eye_shown() {
+    /// The options open in the pupil of the eye, or in a pupil of their own in a small window.
+    pub fn options_fit(&self) -> bool {
+        self.eye_shown() || self.page_fits && matches!(self.page, Page::Lines { .. })
+    }
+
+    pub fn fit_page(&mut self, page: Option<Page>) {
+        self.page_fits = page.is_some();
+        self.page = page.unwrap_or(self.page);
+        if self.focus != Pane::Updates {
+            self.beside = self.focus;
+        }
+        if !self.page.panels() && self.part.is_some() && !self.overlay {
+            self.leave_band();
+        }
+        if self.options && !self.options_fit() {
             (self.options, self.options_from) = (false, (0.0, None));
             self.theme_filter.clear();
         }
@@ -1120,7 +1147,15 @@ impl App {
     pub fn toggle_options(&mut self, now: Instant) {
         self.options_from = (self.dilation(now), Some(now));
         self.options = !self.options;
+        self.options_used = now;
         self.theme_filter.clear();
+    }
+
+    /// Closes the options when nobody chooses anything.
+    pub fn leave_options(&mut self, now: Instant) {
+        if self.options && now.saturating_duration_since(self.options_used) >= UNUSED {
+            self.toggle_options(now);
+        }
     }
 
     pub fn dilation(&self, now: Instant) -> f32 {
@@ -1135,10 +1170,26 @@ impl App {
         self.options_from.1.is_some_and(|at| now.saturating_duration_since(at) < DILATE)
     }
 
+    pub fn scroll_window(&mut self, forward: bool) {
+        const LINES: usize = 5;
+        let row = self.window_row.get();
+        self.window_row.set(if forward { row + self.window_more.get().min(LINES) } else { row.saturating_sub(LINES) });
+    }
+
+    /// Another window starts at its first line.
+    pub fn show_window(&self) {
+        let shown = self.overlay.then_some((self.focus, self.lists[self.focus.index()].selected, self.tile, self.part, self.day));
+        if self.window_of.replace(shown) != shown || shown.is_none() {
+            self.window_row.set(0);
+            self.window_more.set(0);
+        }
+    }
+
     pub fn move_part(&mut self, forward: bool) {
-        let count = Subsystem::ALL.len();
+        let stops = crate::stage::PARTS;
         if let Some(part) = self.part {
-            self.part = Some(if forward { (part + 1) % count } else { (part + count - 1) % count });
+            let place = usize::from(crate::stage::panel_of(part as u8));
+            self.part = Some(stops[(place + if forward { 1 } else { stops.len() - 1 }) % stops.len()]);
         }
     }
 }

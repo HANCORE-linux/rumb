@@ -1,7 +1,7 @@
 use std::fmt::Write;
 
 use ratatui::style::Color;
-use tiny_skia::Pixmap;
+use tiny_skia::{IntRect, Pixmap};
 
 use crate::palette::{Palette, mix};
 
@@ -85,12 +85,15 @@ impl Encoder {
         best.0 as u8
     }
 
-    pub fn encode(&mut self, pixmap: &Pixmap) -> String {
-        let (width, height) = (pixmap.width() as usize, pixmap.height() as usize);
-        let pixels = pixmap.data();
+    /// Encodes one part of the picture.
+    pub fn encode(&mut self, pixmap: &Pixmap, area: IntRect) -> String {
+        let (width, height) = (area.width() as usize, area.height() as usize);
         let mut indices = vec![0u8; width * height];
-        for (slot, pixel) in indices.iter_mut().zip(pixels.as_chunks::<4>().0) {
-            *slot = self.index(pixel[0], pixel[1], pixel[2]);
+        let lines = pixmap.data().as_chunks::<4>().0.chunks(pixmap.width() as usize).skip(area.top() as usize);
+        for (slots, line) in indices.chunks_mut(width).zip(lines) {
+            for (slot, pixel) in slots.iter_mut().zip(&line[area.left() as usize..]) {
+                *slot = self.index(pixel[0], pixel[1], pixel[2]);
+            }
         }
         let mut used = [false; 256];
         for index in &indices {
@@ -191,17 +194,33 @@ fn decimal(out: &mut String, mut value: usize) {
 mod tests {
     use super::*;
 
+    fn whole(pixmap: &Pixmap) -> IntRect {
+        IntRect::from_xywh(0, 0, pixmap.width(), pixmap.height()).unwrap()
+    }
+
+    #[test]
+    fn a_part_is_encoded_like_a_picture_of_its_own() {
+        let mut pixmap = Pixmap::new(20, 18).unwrap();
+        for (at, pixel) in pixmap.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *pixel = [(at * 7 % 200) as u8, (at * 3 % 250) as u8, (at % 90) as u8, 255];
+        }
+        let area = IntRect::from_xywh(5, 4, 11, 13).unwrap();
+        let own = pixmap.clone_rect(area).unwrap();
+        let mut encoder = Encoder::new(&Palette::labra());
+        assert_eq!(encoder.encode(&pixmap, area), encoder.encode(&own, whole(&own)));
+    }
+
     #[test]
     fn encodes_every_pixel_once_per_band() {
         let pal = Palette::labra();
         let mut pixmap = Pixmap::new(13, 14).unwrap();
         pixmap.fill(tiny_skia::Color::from_rgba8(4, 7, 4, 255));
         let mut encoder = Encoder::new(&pal);
-        let text = encoder.encode(&pixmap);
+        let text = encoder.encode(&pixmap, whole(&pixmap));
         assert!(text.starts_with("\x1bP0;1;0q\"1;1;13;14"));
         assert!(text.ends_with("\x1b\\"));
         assert_eq!(text.matches('-').count(), 2);
-        let again = encoder.encode(&pixmap);
+        let again = encoder.encode(&pixmap, whole(&pixmap));
         assert_eq!(text, again);
     }
 
@@ -285,7 +304,7 @@ mod tests {
             let [r, g, b] = rgb(tone);
             *pixel = tiny_skia::PremultipliedColorU8::from_rgba(r, g, b, 255).unwrap();
         }
-        let text = encoder.encode(&pixmap);
+        let text = encoder.encode(&pixmap, whole(&pixmap));
         let decoded = decode(&text, width, height);
         for (i, pixel) in pixmap.pixels().iter().enumerate() {
             assert_eq!(decoded[i], encoder.index(pixel.red(), pixel.green(), pixel.blue()), "pixel {i}");

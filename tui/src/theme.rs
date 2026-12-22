@@ -231,9 +231,11 @@ fn derive(c: &HashMap<String, String>) -> Option<Palette> {
         .chain(["magenta", "blue", "cyan", "green"].into_iter().filter_map(color))
         .find(|candidate| apart(*candidate, red) && apart(*candidate, yellow))
         .unwrap_or(theme_accent);
+    let ok = color("green").unwrap_or(ink);
+    let signal = if signal == ok { unlike_ok(["magenta", "blue", "cyan"].into_iter().filter_map(color), ok, red, yellow).unwrap_or(signal) } else { signal };
     let accent = legible(signal, panel, ink);
-    let relation = legible(color("green").unwrap_or(ink), panel, ink);
-    let taken = [red, yellow, color("green").unwrap_or(ink), signal];
+    let relation = legible(ok, panel, ink);
+    let taken = [red, yellow, ok, signal];
     let eye = ["cyan", "blue", "magenta"].into_iter().filter_map(color).find(|candidate| taken.iter().all(|other| apart(*candidate, *other) && candidate != other)).map_or(ramp(0.7), |candidate| legible(candidate, panel, ink));
     Some(Palette {
         page,
@@ -293,6 +295,13 @@ fn hue_saturation(color: Color) -> (f64, f64) {
         (r - g) / delta + 4.0
     };
     (sector * 60.0, saturation)
+}
+
+/// A strong color for problems that nobody takes for ok, when the theme has one.
+fn unlike_ok(colors: impl Iterator<Item = Color>, ok: Color, red: Color, yellow: Color) -> Option<Color> {
+    let strong = |color: Color| hue_saturation(color).1 >= 0.2;
+    let clear: Vec<Color> = colors.filter(|color| strong(*color) && strong(ok) && apart(*color, ok) && apart(*color, red)).collect();
+    clear.iter().find(|color| apart(**color, yellow)).or(clear.first()).copied()
 }
 
 fn apart(a: Color, b: Color) -> bool {
@@ -410,6 +419,25 @@ mod tests {
             let theme = &bundled()[name];
             assert_eq!(derive(theme).unwrap().teal, legible(hex(&theme["accent"]).unwrap(), derive(theme).unwrap().panel, derive(theme).unwrap().ink), "{name}");
         }
+    }
+
+    #[test]
+    fn problems_do_not_look_like_ok() {
+        let themes = bundled();
+        let source = |name: &str, key: &str| {
+            let pal = derive(&themes[name]).unwrap();
+            (pal.teal, legible(hex(&themes[name][key]).unwrap(), pal.panel, pal.ink))
+        };
+        for name in ["jade-horse", "oxocarbon"] {
+            let (problem, magenta) = source(name, "magenta");
+            assert_eq!(problem, magenta, "{name}");
+        }
+        for name in ["dos-moos", "greek-noir"] {
+            let (problem, accent) = source(name, "accent");
+            assert_eq!(problem, accent, "{name} has no other strong color");
+        }
+        let same: Vec<_> = themes.iter().filter(|(_, theme)| derive(theme).is_some_and(|pal| pal.teal == pal.ok)).map(|(name, _)| name.as_str()).collect();
+        assert_eq!(same.len(), 2, "{same:?}");
     }
 
     #[test]
