@@ -15,6 +15,8 @@ pub const SPAN: usize = 45;
 /// The network chart keeps eight spans, one behind the other.
 pub const HISTORY: usize = SPAN * 8 + 1;
 const NVIDIA_EVERY: u64 = 3;
+const BATTERY_EVERY: u64 = 5;
+const SUPPLIES: &str = "/sys/class/power_supply";
 /// The window of the memory shows this many programs.
 const PROGRAMS: usize = 8;
 
@@ -30,6 +32,8 @@ pub struct Sample {
     pub programs: Vec<(String, u64)>,
     pub gpu: Option<Gpu>,
     pub net: Option<Net>,
+    /// The computer runs on its battery.
+    pub battery: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -40,6 +44,13 @@ pub struct Memory {
     pub buffers: u64,
     pub swap_total: u64,
     pub swap_used: u64,
+}
+
+impl Memory {
+    /// What programs hold; the cache gives way when they need more.
+    pub fn used(&self) -> u64 {
+        self.total.saturating_sub(self.available)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -146,6 +157,7 @@ pub fn demo(second: u64) -> Sample {
         programs: [("chromium", 4.2), ("render-worker", 2.7), ("quickshell", 0.8), ("Hyprland", 0.6), ("ghostty", 0.4), ("pipewire", 0.1)].map(|(name, gib)| (name.to_string(), bytes(gib))).to_vec(),
         gpu: Some(Gpu { load: Some(gpu), temp: Some(54.0 + 0.12 * gpu), vram: Some((bytes(4.8 + 0.2 * gpu_slow), bytes(12.0))), watts: Some(48.0 + gpu * 1.8), cap: Some(250.0), driver: Some("nvidia".into()), core: Some(1500.0 + (gpu * 11.0).round()), core_most: Some(2610.0), memory: Some(9501.0), fan: Some(Fan::Percent(38.0)), encoder: Some(0.0), decoder: Some(12.0) }),
         net: Some(Net { name: "enp4s0".into(), megabits: Some(1000), down: (3.0 + 31.0 * burst.powf(2.2) + 2.0 * fast + 2.5 * wobble).max(0.1) * 1_048_576.0, up: (1.4 + 4.0 * burst.powf(2.5) + 0.4 * fast).max(0.05) * 1_048_576.0, card: true, received: bytes(41.8 + t * 0.008), sent: bytes(6.3 + t * 0.002), dropped: Some(0), errors: Some(0) }),
+        battery: false,
     }
 }
 
@@ -156,12 +168,16 @@ pub fn watch(made_up: bool, programs: Arc<AtomicBool>) -> Receiver<Sample> {
     thread::spawn(move || {
         let mut reader = Reader::new();
         let mut second = HISTORY as u64;
+        let mut battery = false;
         loop {
             let started = Instant::now();
             let sample = if made_up { Some(demo(second)) } else { reader.read(programs.load(Ordering::Relaxed)) };
+            if (second - HISTORY as u64).is_multiple_of(BATTERY_EVERY) {
+                battery = on_battery(SUPPLIES);
+            }
             second += 1;
             if let Some(sample) = sample
-                && send.send(sample).is_err()
+                && send.send(Sample { battery, ..sample }).is_err()
             {
                 return;
             }
@@ -169,6 +185,17 @@ pub fn watch(made_up: bool, programs: Arc<AtomicBool>) -> Receiver<Sample> {
         }
     });
     samples
+}
+
+/// Whether the battery of the computer feeds it: there is one, and nothing plugged in delivers.
+/// Without a sensor for the plug the battery tells it; the batteries of mice and the like do not count.
+fn on_battery(supplies: impl AsRef<Path>) -> bool {
+    let supplies: Vec<(PathBuf, String)> = entries(supplies).into_iter().filter(|dir| text(dir.join("scope")).as_deref() != Some("Device")).filter_map(|dir| text(dir.join("type")).map(|kind| (dir, kind))).collect();
+    let (batteries, plugs): (Vec<_>, Vec<_>) = supplies.into_iter().filter(|(dir, kind)| kind == "Battery" || dir.join("online").exists()).partition(|(_, kind)| kind == "Battery");
+    if plugs.is_empty() {
+        return batteries.iter().any(|(dir, _)| text(dir.join("status")).as_deref() == Some("Discharging"));
+    }
+    !batteries.is_empty() && plugs.iter().all(|(dir, _)| number(dir.join("online")) == Some(0))
 }
 
 struct Reader {
@@ -232,6 +259,7 @@ impl Reader {
             programs: if programs { largest(entries("/proc").into_iter().filter_map(|dir| program(&text(dir.join("status"))?))) } else { Vec::new() },
             gpu: self.gpu(),
             net,
+            battery: false,
         })
     }
 
@@ -372,9 +400,33 @@ mod tests {
     }
 
     #[test]
+    fn the_battery_counts_when_nothing_is_plugged_in() {
+        let root = std::env::temp_dir().join(format!("rumb-supplies-{}", std::process::id()));
+        let supply = |name: &str, fields: &[(&str, &str)]| {
+            fs::create_dir_all(root.join(name)).unwrap();
+            for (field, value) in fields {
+                fs::write(root.join(name).join(field), format!("{value}\n")).unwrap();
+            }
+        };
+        assert!(!on_battery(&root));
+        supply("hidpp_battery_0", &[("type", "Battery"), ("scope", "Device"), ("status", "Discharging"), ("online", "1")]);
+        assert!(!on_battery(&root));
+        supply("BAT0", &[("type", "Battery"), ("status", "Discharging")]);
+        assert!(on_battery(&root));
+        supply("AC", &[("type", "Mains"), ("online", "1")]);
+        assert!(!on_battery(&root));
+        supply("AC", &[("online", "0")]);
+        assert!(on_battery(&root));
+        supply("ucsi-source-psy-1", &[("type", "USB"), ("online", "1")]);
+        assert!(!on_battery(&root));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn memory_and_swap_come_from_meminfo() {
         let memory = memory("MemTotal:       1000 kB\nMemFree:         200 kB\nMemAvailable:    600 kB\nBuffers:          50 kB\nSwapTotal:       100 kB\nSwapFree:         40 kB\n").unwrap();
         assert_eq!((memory.total, memory.available, memory.free, memory.buffers), (1_024_000, 614_400, 204_800, 51_200));
+        assert_eq!(memory.used(), 409_600);
         assert_eq!((memory.swap_total, memory.swap_used), (102_400, 61_440));
         assert_eq!(super::memory("MemTotal: 1000 kB\n"), None);
     }

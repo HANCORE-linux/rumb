@@ -93,6 +93,11 @@ impl Pictures {
         Pictures { font, slots: HashMap::new(), pending: HashMap::new(), ids: HashMap::new(), free: Vec::new(), eye, rest, done }
     }
 
+    /// A picture is being painted and not shown yet.
+    pub fn waiting(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     pub fn cell(&self) -> (u16, u16) {
         (self.font.width, self.font.height)
     }

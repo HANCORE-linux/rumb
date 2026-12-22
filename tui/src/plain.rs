@@ -356,7 +356,7 @@ fn draw_panel(buf: &mut Buffer, at: Rect, app: &App, index: usize, value: &Value
         0 => curve(buf, chart(2, 3), &hardware.load, 100.0, pal.ink2),
         1 => {
             let Some(memory) = &hardware.now.memory else { return };
-            let active = memory.total.saturating_sub(memory.available);
+            let active = memory.used();
             let cache = memory.total.saturating_sub(memory.free).saturating_sub(active + memory.buffers);
             let share = |bytes: u64| bytes as f32 / memory.total.max(1) as f32;
             bar(buf, chart(2, 1), &[(share(active), pal.ink), (share(cache), pal.faint)], pal);

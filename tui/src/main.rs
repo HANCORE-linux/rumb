@@ -15,6 +15,7 @@ mod source;
 mod stage;
 mod theme;
 mod tiles;
+mod window;
 
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
@@ -56,6 +57,36 @@ fn watch_terminal() {
             std::process::exit(129);
         }
     });
+}
+
+/// The time on the page. It stands still while nobody sees the window, so that everything goes on where it stopped.
+#[derive(Default)]
+struct Clock {
+    behind: Duration,
+    stopped: Option<Instant>,
+}
+
+impl Clock {
+    fn at(&self, real: Instant) -> Instant {
+        self.stopped.unwrap_or_else(|| real.checked_sub(self.behind).unwrap_or(real))
+    }
+
+    fn now(&self) -> Instant {
+        self.at(Instant::now())
+    }
+
+    fn stop(&mut self, real: Instant) {
+        self.stopped = Some(self.at(real));
+    }
+
+    fn go_on(&mut self, real: Instant) {
+        self.behind = self.behind(real);
+        self.stopped = None;
+    }
+
+    fn behind(&self, real: Instant) -> Duration {
+        self.stopped.map_or(self.behind, |at| real.saturating_duration_since(at))
+    }
 }
 
 const USAGE: &str = "rumb — Track software health. Spot trouble early.
@@ -397,6 +428,21 @@ fn tilde(path: &std::path::Path) -> String {
     }
 }
 
+/// Waits for the terminal, but no longer than until the window is seen again.
+fn wait(timeout: Duration, seen: &AtomicBool) -> io::Result<bool> {
+    let end = Instant::now() + timeout;
+    while !seen.load(Ordering::Relaxed) {
+        let left = end.saturating_duration_since(Instant::now());
+        if event::poll(left.min(Duration::from_millis(25)))? {
+            return Ok(true);
+        }
+        if left.is_zero() {
+            break;
+        }
+    }
+    Ok(false)
+}
+
 fn run(terminal: &mut DefaultTerminal, options: &Options, script: Option<PathBuf>, theme: &mut Theme, pictures: &mut Option<pictures::Pictures>) -> io::Result<bool> {
     let (mut child, mut rx) = start_source(options, script.as_ref())?;
     let animate = !options.no_anim && pictures.is_some();
@@ -415,12 +461,23 @@ fn run(terminal: &mut DefaultTerminal, options: &Options, script: Option<PathBuf
     let mut next_frame = last_frame;
     let (copy_done, copies) = std::sync::mpsc::channel();
     let mut copying = 0;
+    let mut clock = Clock::default();
+    let mut behind = Duration::ZERO;
+    let seen = if animate { window::watch() } else { std::sync::Arc::new(AtomicBool::new(true)) };
 
     loop {
         if SIGNAL.load(Ordering::Relaxed) != 0 {
             break;
         }
-        let now = Instant::now();
+        let real = Instant::now();
+        let away = !seen.load(Ordering::Relaxed) && app.finished_at.is_some();
+        if away && clock.stopped.is_none() {
+            clock.stop(real);
+        } else if !away && clock.stopped.is_some() {
+            clock.go_on(real);
+        }
+        let now = clock.at(real);
+        motion.leave(away);
         while source_open {
             match rx.try_recv() {
                 Ok(Msg::Event(event, raw)) => motion.push(event, &raw, &mut app, now),
@@ -450,17 +507,21 @@ fn run(terminal: &mut DefaultTerminal, options: &Options, script: Option<PathBuf
         }
         while let Ok(sample) = samples.try_recv() {
             std::sync::Arc::make_mut(&mut app.hardware).push(sample);
-            app.hardware_at = Some(Instant::now());
+            app.hardware_at = clock.stopped.is_none().then_some(now);
         }
         while let Ok((copied, result)) = copies.try_recv() {
             copying -= 1;
             app.status = Some(match result {
-                Ok(()) => (copied, true, Instant::now()),
-                Err(error) => (format!("copy failed: {error}"), false, Instant::now()),
+                Ok(()) => (copied, true, now),
+                Err(error) => (format!("copy failed: {error}"), false, now),
             });
         }
 
-        theme.refresh(now);
+        let late = clock.behind(real);
+        app.start_at = app.start_at.and_then(|at| at.checked_sub(late - behind));
+        behind = late;
+
+        theme.refresh(real);
         app.leave_options(now);
         motion.step(&mut app, now, now.saturating_duration_since(last_frame).as_secs_f32());
         last_frame = now;
@@ -479,15 +540,17 @@ fn run(terminal: &mut DefaultTerminal, options: &Options, script: Option<PathBuf
             rows = scene.rows;
             if let Some(pictures) = pictures.as_mut() {
                 let pal = theme.palette;
-                pictures.draw(frame, scene, &pal, theme.generation, now, |picture| Box::new(move |width, height, cell_height| stage::paint(&picture, &pal, width, height, cell_height)));
+                pictures.draw(frame, scene, &pal, theme.generation, real, |picture| Box::new(move |width, height, cell_height| stage::paint(&picture, &pal, width, height, cell_height)));
             }
         });
         execute!(io::stdout(), EndSynchronizedUpdate)?;
         drawn?;
 
-        let timeout = if page::moving(&app, &motion, now) {
-            let frame = if app.page == Page::Eye { pictures::FRAME } else { pictures::FRAME * 2 };
-            if now >= next_frame {
+        let timeout = if clock.stopped.is_some() {
+            if pictures.as_ref().is_some_and(pictures::Pictures::waiting) { pictures::FRAME } else { Duration::from_millis(500) }
+        } else if page::moving(&app, &motion, now) {
+            let frame = if app.page == Page::Eye && !app.hardware.now.battery { pictures::FRAME } else { pictures::FRAME * 2 };
+            if real >= next_frame {
                 next_frame = (next_frame + frame).max(Instant::now());
             }
             next_frame.saturating_duration_since(Instant::now())
@@ -497,23 +560,29 @@ fn run(terminal: &mut DefaultTerminal, options: &Options, script: Option<PathBuf
             motion.wake(now).map_or(Duration::from_millis(500), |wake| wake.clamp(Duration::from_millis(10), Duration::from_millis(500)))
         };
 
-        if !event::poll(timeout)? {
+        let ready = if clock.stopped.is_some() { wait(timeout, &seen)? } else { event::poll(timeout)? };
+        if !ready {
             continue;
         }
         let before = (app.focus, app.lists[app.focus.index()].selected, app.tile, app.part);
-        match event::read()? {
-            TermEvent::Key(key) if key.kind == KeyEventKind::Press => match on_key(&mut app, key, rows, Instant::now()) {
+        let event = event::read()?;
+        if clock.stopped.is_some() && matches!(event, TermEvent::Key(_)) {
+            seen.store(true, Ordering::Relaxed);
+            clock.go_on(Instant::now());
+        }
+        match event {
+            TermEvent::Key(key) if key.kind == KeyEventKind::Press => match on_key(&mut app, key, rows, clock.now()) {
                 Action::Nothing => {
                     if (app.focus, app.lists[app.focus.index()].selected, app.tile, app.part) != before {
-                        motion.select(&app, Instant::now());
+                        motion.select(&app, clock.now());
                     }
                 }
                 Action::Quit => break,
                 Action::Rescan => {
                     drop(child.take());
                     (child, rx) = start_source(options, script.as_ref())?;
-                    motion = Motion::new(animate, Instant::now());
-                    let mut fresh = App::new(options.demo, animate, Instant::now());
+                    motion = Motion::new(animate, clock.now());
+                    let mut fresh = App::new(options.demo, animate, clock.now());
                     fresh.visible = app.visible;
                     fresh.focus = app.focus;
                     fresh.pictures = app.pictures;
@@ -530,8 +599,8 @@ fn run(terminal: &mut DefaultTerminal, options: &Options, script: Option<PathBuf
                 Action::Export => {
                     let result = export::dir().ok_or_else(|| io::Error::other("HOME is not set")).and_then(|dir| export::write(&app, &dir, &app::local_stamp()));
                     app.status = Some(match result {
-                        Ok(path) => (format!("exported {}", tilde(&path)), true, Instant::now()),
-                        Err(error) => (format!("export failed: {error}"), false, Instant::now()),
+                        Ok(path) => (format!("exported {}", tilde(&path)), true, clock.now()),
+                        Err(error) => (format!("export failed: {error}"), false, clock.now()),
                     });
                 }
                 action @ (Action::Theme(_) | Action::ThemeFilter) => {
@@ -541,7 +610,7 @@ fn run(terminal: &mut DefaultTerminal, options: &Options, script: Option<PathBuf
                     }
                     app.theme.clone_from(&theme.name);
                     if let Err(error) = theme::save(&theme.name) {
-                        app.status = Some((format!("theme not saved: {error}"), false, Instant::now()));
+                        app.status = Some((format!("theme not saved: {error}"), false, clock.now()));
                     }
                 }
                 Action::CopyCommand => {
@@ -1305,6 +1374,62 @@ mod tests {
         motion.step(&mut app, now + Duration::from_millis(200), 0.2);
         assert_eq!(motion.look(now + Duration::from_millis(400)), Some(motion::Target::List(1)));
         assert_eq!(motion.look(now + Duration::from_secs(3)), None);
+    }
+
+    #[test]
+    fn the_clock_goes_on_where_it_stopped() {
+        let start = Instant::now();
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+        let mut clock = Clock::default();
+        assert_eq!(clock.at(at(5)), at(5));
+        clock.stop(at(10));
+        assert_eq!((clock.at(at(70)), clock.behind(at(70))), (at(10), Duration::from_secs(60)));
+        clock.go_on(at(100));
+        assert_eq!((clock.at(at(101)), clock.behind(at(101))), (at(11), Duration::from_secs(90)));
+        clock.stop(at(110));
+        clock.go_on(at(120));
+        assert_eq!(clock.at(at(121)), at(21));
+    }
+
+    #[test]
+    fn events_nobody_sees_go_straight_to_the_list_and_leave_the_eye_alone() {
+        let started = Instant::now();
+        let mut app = App::new(false, true, started);
+        app.pictures = true;
+        let mut motion = Motion::new(true, started);
+        let mut stream = demo_events().into_iter().peekable();
+        let last = demo_events().last().unwrap().0;
+        let mut now = started;
+        for frame in 0..=(last + 3_000) / 33 {
+            now = started + Duration::from_millis(frame * 33);
+            while let Some((_, event)) = stream.next_if(|(time, _)| *time <= frame * 33) {
+                motion.push(event, "raw", &mut app, now);
+            }
+            motion.step(&mut app, now, 0.033);
+        }
+        assert!(app.finished_at.is_some());
+        let eye = |app: &App, motion: &Motion| {
+            let mut terminal = Terminal::new(TestBackend::new(211, 68)).unwrap();
+            let mut eye = None;
+            terminal.draw(|frame| eye = page::draw(frame, app, motion, &palette::Palette::labra(), now, (10, 21)).placements.into_iter().map(|placement| placement.picture).find(stage::Part::alive)).unwrap();
+            let mut print = std::hash::DefaultHasher::new();
+            eye.expect("the eye is drawn").fingerprint(&mut print);
+            std::hash::Hasher::finish(&print)
+        };
+        let journal = |message: &str| serde_json::from_value(json!({"event": "journal", "time": "23:59:59", "day": "2026-10-17", "ident": "kernel", "message": message, "priority": "3"})).unwrap();
+        let events = app.events.len();
+        motion.push(journal("before"), "raw", &mut app, now);
+        motion.step(&mut app, now, 0.0);
+        assert_eq!(app.events.len(), events);
+        motion.leave(true);
+        motion.push(journal("after"), "raw", &mut app, now);
+        assert_eq!(app.events.iter().rev().take(2).map(|event| event.message.as_str()).collect::<Vec<_>>(), ["after", "before"]);
+        let before = eye(&app, &motion);
+        motion.push(journal("last"), "raw", &mut app, now);
+        motion.leave(false);
+        motion.step(&mut app, now, 0.0);
+        assert_eq!(eye(&app, &motion), before);
+        assert!(page::moving(&app, &motion, now));
     }
 
     #[test]

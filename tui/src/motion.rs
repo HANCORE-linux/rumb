@@ -105,6 +105,8 @@ struct Turn {
 
 pub struct Motion {
     enabled: bool,
+    /// Nobody sees the window; new events go straight to the lists.
+    away: bool,
     born: Instant,
     cursor: Instant,
     open: Option<usize>,
@@ -230,6 +232,7 @@ impl Motion {
         let empty: Arc<Vec<char>> = Arc::new(Vec::new());
         Motion {
             enabled,
+            away: false,
             born: now,
             cursor: now,
             open: None,
@@ -272,6 +275,35 @@ impl Motion {
 
     pub fn enabled(&self) -> bool {
         self.enabled
+    }
+
+    pub fn leave(&mut self, away: bool) {
+        self.away = away;
+    }
+
+    fn perform(&mut self, act: Act, app: &mut App) {
+        match act {
+            Act::Apply(event, arrived) => app.apply(*event, arrived),
+            Act::Done(index, arrival) => {
+                if app.stage_done_at[index].is_some() {
+                    app.stage_done_at[index] = Some(arrival);
+                }
+            }
+            Act::Feed(text) => {
+                self.feeds += 1;
+                self.before = std::mem::replace(&mut self.feed, (self.feeds, text));
+                self.switch = self.clock;
+            }
+        }
+    }
+
+    /// Performs everything that is due until then, in its order.
+    fn catch_up(&mut self, app: &mut App, until: Option<Instant>) {
+        self.acts.sort_by_key(|(at, sequence, _)| (*at, *sequence));
+        let due = until.map_or(self.acts.len(), |until| self.acts.partition_point(|(at, _, _)| *at <= until));
+        for (_, _, act) in self.acts.drain(..due).collect::<Vec<_>>() {
+            self.perform(act, app);
+        }
     }
 
     fn act(&mut self, at: Instant, act: Act) {
@@ -329,6 +361,12 @@ impl Motion {
     pub fn push(&mut self, event: Event, raw: &str, app: &mut App, now: Instant) {
         if !self.enabled {
             app.apply(event, now);
+            return;
+        }
+        if self.away {
+            self.catch_up(app, None);
+            app.apply(event, now);
+            app.event_at = None;
             return;
         }
         self.last_activity = now;
@@ -563,23 +601,7 @@ impl Motion {
         }
         self.fire_select(app, now);
         if self.acts.iter().any(|(at, _, _)| *at <= now) {
-            self.acts.sort_by_key(|(at, sequence, _)| (*at, *sequence));
-            let due = self.acts.partition_point(|(at, _, _)| *at <= now);
-            for (_, _, act) in self.acts.drain(..due).collect::<Vec<_>>() {
-                match act {
-                    Act::Apply(event, arrived) => app.apply(*event, arrived),
-                    Act::Done(index, arrival) => {
-                        if app.stage_done_at[index].is_some() {
-                            app.stage_done_at[index] = Some(arrival);
-                        }
-                    }
-                    Act::Feed(text) => {
-                        self.feeds += 1;
-                        self.before = std::mem::replace(&mut self.feed, (self.feeds, text));
-                        self.switch = self.clock;
-                    }
-                }
-            }
+            self.catch_up(app, Some(now));
         }
         let running = self.typing(now) || self.open.is_some();
         let flying = self.comets.iter().any(|comet| now >= comet.start && now <= comet.end());
