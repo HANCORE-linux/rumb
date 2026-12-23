@@ -343,6 +343,13 @@ pub fn option_lines(options: &Options) -> Vec<OptionLine> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_letters_of_the_pictures_cover_the_signs_on_the_page() {
+        for sign in "›·…→↑↓≤≈×−°³⁴⁵".chars() {
+            assert!(atlases().iter().all(|atlas| atlas.glyph(sign).is_some()), "{sign} is missing");
+        }
+    }
+
     fn options(filter: &str, position: usize, matches: usize) -> Options {
         Options { theme: "blackgold".into(), filter: filter.into(), position, matches, at_rate: false, rate: 60, battery: false }
     }

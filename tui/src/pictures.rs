@@ -76,8 +76,17 @@ struct Done {
     pieces: Option<Vec<(Rect, Option<Protocol>)>>,
 }
 
+/// tmux says that it shows pictures and then loses parts of the page.
+fn in_tmux(term: &str, program: &str) -> bool {
+    term.starts_with("tmux") || term.starts_with("screen") || program == "tmux" && term != "xterm-kitty"
+}
+
 impl Pictures {
     pub fn query() -> Option<Self> {
+        let [term, program] = ["TERM", "TERM_PROGRAM"].map(|name| std::env::var(name).unwrap_or_default());
+        if in_tmux(&term, &program) {
+            return None;
+        }
         let picker = Picker::from_query_stdio_with_options(QueryStdioOptions { kitty_compression: true, ..QueryStdioOptions::default() }).ok()?;
         if picker.protocol_type() == ProtocolType::Halfblocks {
             return None;
@@ -336,6 +345,22 @@ mod tests {
         let mut pixmap = Pixmap::new(width, height)?;
         pixmap.fill(tiny_skia::Color::from_rgba8(step as u8, 0, 0, 255));
         Some(pixmap)
+    }
+
+    #[test]
+    fn tmux_gets_the_page_in_characters() {
+        for (term, program, expected) in [
+            ("tmux-256color", "tmux", true),
+            ("xterm-256color", "tmux", true),
+            ("tmux-256color", "", true),
+            ("screen-256color", "", true),
+            ("foot", "", false),
+            ("xterm-256color", "", false),
+            ("xterm-kitty", "tmux", false),
+            ("xterm-ghostty", "ghostty", false),
+        ] {
+            assert_eq!(in_tmux(term, program), expected, "{term} {program}");
+        }
     }
 
     #[test]

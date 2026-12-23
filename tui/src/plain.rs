@@ -156,6 +156,7 @@ fn window_in(plan: &Layout, at: Rect, app: &App, pal: &Palette) -> Option<Detail
     let own = plan.lists.iter().find(|(pane, list)| *pane == Pane::Updates && *list != at && app.list_focused(*pane));
     if let (Some((_, list)), Some(update)) = (own, app.visible_updates().get(app.lists[0].selected))
         && arrow(&update.old, &update.new).chars().count() <= version_room(list.width)
+        && page::upstream(&update.old, &update.new).is_none()
         && at.width < plan.area.width - 4
     {
         detail.facts.retain(|(name, ..)| name != "version");
@@ -427,7 +428,7 @@ fn draw_list(buf: &mut Buffer, at: Rect, list: &List, titled: bool, pal: &Palett
                 text(buf, x, y, &name_in(second - 2, name), ink(strong), w);
                 let full = arrow(old, new);
                 let room = version_room(w);
-                text(buf, x + second, y, &if full.chars().count() <= room { full } else { page::versions(old, new, room) }, ink(pal.ink2), w - second);
+                text(buf, x + second, y, &if full.chars().count() <= room && page::upstream(old, new).is_none() { full } else { page::versions(old, new, room, list.apt) }, ink(pal.ink2), w - second);
                 right(buf, at.right(), y, risk, ink(*color));
             }
             Row::Problem { name, days: steps, kind: what, count, crash, own, .. } => {

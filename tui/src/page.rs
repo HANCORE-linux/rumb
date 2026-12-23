@@ -125,7 +125,7 @@ pub(crate) fn checks(app: &App) -> Vec<(&'static str, String, Severity)> {
     }
     if let Some(preflight) = &app.preflight {
         let (snapshot, severity) = match preflight.snapshot_by.as_str() {
-            "snap-pac" => ("automatic", Severity::Ok),
+            "snap-pac" | "snapper" => ("automatic", Severity::Ok),
             "omarchy-update" => ("omarchy-update", Severity::Warn),
             _ if preflight.snapper_configured => ("not auto", Severity::Warn),
             _ => ("none", Severity::Warn),
@@ -139,7 +139,7 @@ pub(crate) fn checks(app: &App) -> Vec<(&'static str, String, Severity)> {
         };
         checks.push(("space", space.into(), severity));
     }
-    if app.stage_done_at[2].is_some() {
+    if app.stage_done_at[2].is_some() && app.news_checked {
         let (news, severity) = if app.news_failed {
             ("failed".to_string(), Severity::Warn)
         } else if app.manual() > 0 {
@@ -351,9 +351,9 @@ pub(crate) fn kind_label(kind: &str) -> &'static str {
     }
 }
 
-fn owner_text(problem: &Problem, pal: &Palette) -> (String, Color) {
+fn owner_text(app: &App, problem: &Problem, pal: &Palette) -> (String, Color) {
     match problem.status.as_str() {
-        "possibly-fixed" => (format!("{} → {}", problem.package, short_version(problem.fix_version())), pal.teal),
+        "possibly-fixed" => (format!("{} → {}", problem.package, target(problem.old_version(), problem.fix_version(), app.apt)), pal.teal),
         "config" => ("fix in the Hyprland config".to_string(), pal.warn),
         "not-packaged" => ("not from a package".to_string(), pal.faint),
         "unknown-owner" => ("owner unknown".to_string(), pal.faint),
@@ -392,13 +392,13 @@ pub(crate) fn source_problem<'a>(app: &'a App, source: &crate::app::DaySource) -
 
 fn source_owner(app: &App, source: &crate::app::DaySource, pal: &Palette) -> Option<(String, Color)> {
     if let Some(problem) = source_problem(app, source) {
-        return Some(owner_text(problem, pal));
+        return Some(owner_text(app, problem, pal));
     }
     if source.package.is_empty() {
         return None;
     }
     Some(match app.updates.iter().find(|update| update.name == source.package) {
-        Some(update) => (format!("{} → {}", source.package, short_version(&update.new)), pal.teal),
+        Some(update) => (format!("{} → {}", source.package, target(&update.old, &update.new, app.apt)), pal.teal),
         None => (format!("{} · no update pending", source.package), pal.label),
     })
 }
@@ -482,9 +482,9 @@ fn starts(app: &App) -> Vec<Start<'_>> {
     groups
 }
 
-fn change_text(change: &crate::app::DayChange) -> String {
+fn change_text(app: &App, change: &crate::app::DayChange) -> String {
     match change.version.split_once(" -> ") {
-        Some((old, new)) => format!("{} {}  {}", change.action, change.name, versions(old, new, 60)),
+        Some((old, new)) => format!("{} {}  {}", change.action, change.name, versions(old, new, 60, app.apt)),
         None => format!("{} {}  {}", change.action, change.name, short_version(&change.version)),
     }
 }
@@ -534,13 +534,18 @@ fn tile_details(app: &App, tile: usize, room: usize, pal: &Palette) -> (&'static
     let mut lines: Vec<(String, String, Color)> = Vec::new();
     let name = match tile {
         0 => {
+            let secure: Vec<&str> = app.sorted_updates().into_iter().filter(|update| update.security).map(|update| update.name.as_str()).collect();
+            if !secure.is_empty() {
+                let more = if secure.len() > 24 { format!(", + {} more", secure.len() - 24) } else { String::new() };
+                wrapped(&mut lines, "security", &format!("{} · {}{more}", secure.len(), secure[..secure.len().min(24)].join(", ")), room, pal.ink);
+            }
             for (risk, color) in [("high", pal.alert), ("medium", pal.warn), ("low", pal.ink)] {
                 let mut chosen: Vec<&Update> = app.updates.iter().filter(|update| update.risk == risk || risk == "low" && update.risk != "high" && update.risk != "medium").collect();
                 chosen.sort_by(|a, b| a.name.cmp(&b.name));
                 let (told, rest): (Vec<&Update>, Vec<&Update>) = chosen.into_iter().partition(|update| risk != "low" || !may_fix(app, update).is_empty());
                 for (index, update) in told.iter().take(8).enumerate() {
                     let reason = if update.reason.is_empty() { String::new() } else { format!(" · {}", update.reason) };
-                    lines.push((if index == 0 { risk } else { "" }.into(), format!("{}  {}{reason}{}", update.name, versions(&update.old, &update.new, 60), may_fix(app, update)), color));
+                    lines.push((if index == 0 { risk } else { "" }.into(), format!("{}  {}{reason}{}", update.name, versions(&update.old, &update.new, 60, app.apt), may_fix(app, update)), color));
                 }
                 if told.len() > 8 {
                     lines.push((String::new(), format!("+ {} more", told.len() - 8), pal.label));
@@ -550,7 +555,7 @@ fn tile_details(app: &App, tile: usize, room: usize, pal: &Palette) -> (&'static
                     wrapped(&mut lines, if told.is_empty() { risk } else { "" }, &format!("{} · {}", names.len(), names.join(", ")), room, pal.ink);
                 }
             }
-            let kinds: Vec<String> = ["epoch", "major", "minor", "patch", "date", "rebuild", "other"]
+            let kinds: Vec<String> = ["epoch", "major", "minor", "patch", "date", "revision", "rebuild", "other"]
                 .into_iter()
                 .filter_map(|kind| {
                     let count = app.updates.iter().filter(|update| update.bump == kind).count();
@@ -563,7 +568,7 @@ fn tile_details(app: &App, tile: usize, room: usize, pal: &Palette) -> (&'static
             if app.updates.iter().any(|update| update.installed_delta_bytes.is_some()) {
                 lines.push(("disk change".into(), signed_bytes(app.installed_delta()), pal.ink));
             }
-            for (source, name, note) in [("aur", "AUR", " · built locally"), ("flatpak", "Flatpak", ""), ("mise", "mise", "")] {
+            for (source, name, note) in [("aur", "AUR", " · built locally"), ("snap", "Snap", ""), ("flatpak", "Flatpak", ""), ("mise", "mise", "")] {
                 let names: Vec<&str> = app.updates.iter().filter(|update| update.source == source).map(|update| update.name.as_str()).collect();
                 if !names.is_empty() {
                     wrapped(&mut lines, name, &format!("{} · {}{note}", names.len(), names.join(", ")), room, pal.ink);
@@ -578,9 +583,8 @@ fn tile_details(app: &App, tile: usize, room: usize, pal: &Palette) -> (&'static
             let days = app.shown_days();
             for activity in &days {
                 let day = activity.date.get(5..).unwrap_or(&activity.date);
-                let crashes = if activity.crashes == 1 { "crash" } else { "crashes" };
-                let errors = if activity.errors == 1 { "error" } else { "errors" };
-                lines.push((day.into(), format!("{} {crashes} · {} {errors}", thousands(activity.crashes), thousands(activity.errors)), if activity.crashes > 0 { pal.teal } else { pal.ink }));
+                let crashes = if app.crashes_known() { format!("{} · ", counted(activity.crashes, "crash", "crashes")) } else { String::new() };
+                lines.push((day.into(), format!("{crashes}{}", counted(activity.errors, "error", "errors")), if activity.crashes > 0 { pal.teal } else { pal.ink }));
             }
             if let Some(day) = days.get(app.chosen_day()) {
                 let (sources, changes, _) = day_parts(app, day);
@@ -590,7 +594,7 @@ fn tile_details(app: &App, tile: usize, room: usize, pal: &Palette) -> (&'static
                     lines.push((if index == 0 { on.clone() } else { String::new() }, format!("{} × {} · {}{owner}", thousands(source.count), if source.kind == "crash" { "crash" } else { "error" }, source_name(app, source)), pal.teal));
                 }
                 for (index, change) in changes.iter().enumerate() {
-                    lines.push((if index == 0 { "pacman".into() } else { String::new() }, change_text(change), pal.ink));
+                    lines.push((if index == 0 { app.manager().into() } else { String::new() }, change_text(app, change), pal.ink));
                 }
             }
             if app.activity.iter().all(|activity| activity.crashes + activity.errors == 0) {
@@ -602,7 +606,7 @@ fn tile_details(app: &App, tile: usize, room: usize, pal: &Palette) -> (&'static
             for (index, start) in starts(app).iter().take(3).enumerate() {
                 let when = if start.change.time.is_empty() { start.day.get(5..).unwrap_or(start.day).to_string() } else { format!("{} {}", start.day.get(5..).unwrap_or(start.day), start.change.time) };
                 let (old, new) = start.change.version.split_once(" -> ").unwrap_or(("", start.change.version.as_str()));
-                wrapped(&mut lines, if index == 0 { "started after" } else { "" }, &format!("{when}  {}  {}", start.change.name, versions(old, new, 60)), room, pal.ink);
+                wrapped(&mut lines, if index == 0 { "started after" } else { "" }, &format!("{when}  {}  {}", start.change.name, versions(old, new, 60, app.apt)), room, pal.ink);
                 let mut kinds: Vec<String> = Vec::new();
                 for kind in ["crashed", "failed", "errors"] {
                     let names: Vec<&str> = start.problems.iter().filter(|(other, _)| *other == kind).map(|(_, name)| name.as_str()).collect();
@@ -619,7 +623,7 @@ fn tile_details(app: &App, tile: usize, room: usize, pal: &Palette) -> (&'static
                 .last_upgraded
                 .iter()
                 .map(|entry| match entry.split_once(' ').and_then(|(name, change)| change.split_once(" -> ").map(|(old, new)| (name, old, new))) {
-                    Some((name, old, new)) => (name, format!("{name}  {}", versions(old, new, 60))),
+                    Some((name, old, new)) => (name, format!("{name}  {}", versions(old, new, 60, app.apt))),
                     None => (entry.split(' ').next().unwrap_or(entry), entry.clone()),
                 })
                 .collect();
@@ -695,7 +699,7 @@ fn tile_details(app: &App, tile: usize, room: usize, pal: &Palette) -> (&'static
                         let value = if package.old.is_empty() {
                             format!("{} {} · new", package.name, package.new.rsplit_once('-').map_or(package.new.as_str(), |(version, _)| version))
                         } else {
-                            format!("{}  {}", package.name, versions(&package.old, &package.new, 60))
+                            format!("{}  {}", package.name, versions(&package.old, &package.new, 60, app.apt))
                         };
                         lines.push((if index == 0 { "packages" } else { "" }.into(), value, pal.ink));
                     }
@@ -726,7 +730,7 @@ fn tile_details(app: &App, tile: usize, room: usize, pal: &Palette) -> (&'static
                             _ => ("low risk", pal.label),
                         };
                         let reason = if update.reason.is_empty() { String::new() } else { format!(" · {}", update.reason) };
-                        lines.push((String::new(), format!("{}  {} · {risk}{reason}", update.name, versions(&update.old, &update.new, 60)), color));
+                        lines.push((String::new(), format!("{}  {} · {risk}{reason}", update.name, versions(&update.old, &update.new, 60, app.apt)), color));
                     }
                     None => lines.push((String::new(), problem.update.clone(), pal.label)),
                 }
@@ -738,8 +742,8 @@ fn tile_details(app: &App, tile: usize, room: usize, pal: &Palette) -> (&'static
         }
         4 => {
             if let Some(freeable) = app.anatomy.as_ref().and_then(|anatomy| anatomy.cache_freeable_bytes).filter(|freeable| *freeable > 0) {
-                lines.push(("free cache".into(), format!("{CACHE_COMMAND} · frees {}", bytes(freeable)), pal.ink));
-                lines.push((String::new(), "keeps the newest version of each package, so no downgrade from the cache".into(), pal.label));
+                lines.push(("free cache".into(), format!("{} · frees {}", app.cache_clean(), bytes(freeable)), pal.ink));
+                lines.push((String::new(), if app.apt { "deletes every downloaded package" } else { "keeps the newest version of each package, so no downgrade from the cache" }.into(), pal.label));
             }
             if let Some(anatomy) = &app.anatomy {
                 for (index, chunk) in anatomy.orphan_names.chunks(4).enumerate() {
@@ -766,7 +770,7 @@ fn tile_details(app: &App, tile: usize, room: usize, pal: &Palette) -> (&'static
                 }
                 for update in risky.iter().take(12) {
                     let reason = if update.reason.is_empty() { String::new() } else { format!(" · {}", update.reason) };
-                    lines.push((String::new(), format!("{}  {}{reason}", update.name, versions(&update.old, &update.new, 60)), pal.ink));
+                    lines.push((String::new(), format!("{}  {}{reason}", update.name, versions(&update.old, &update.new, 60, app.apt)), pal.ink));
                 }
                 if risky.len() > 12 {
                     lines.push((String::new(), format!("+ {} more", risky.len() - 12), pal.label));
@@ -780,7 +784,7 @@ fn tile_details(app: &App, tile: usize, room: usize, pal: &Palette) -> (&'static
                 let (state, color) = if anatomy.reboot_pending {
                     (format!("pending · {} running, {installed} installed", anatomy.kernel_running), pal.alert)
                 } else if anatomy.reboot_requested {
-                    ("pending · requested by Omarchy".to_string(), pal.alert)
+                    (format!("pending · requested by {}", if app.apt { "an update" } else { "Omarchy" }), pal.alert)
                 } else if !after.is_empty() {
                     (reboot_reason(&after), pal.warn)
                 } else {
@@ -815,13 +819,13 @@ fn tile_details(app: &App, tile: usize, room: usize, pal: &Palette) -> (&'static
                 if files.is_empty() {
                     lines.push(("configs".into(), "no config file waits in /etc".into(), pal.ok));
                 } else {
-                    let kinds: Vec<&str> = [(".pacnew", "new versions (.pacnew)"), (".pacsave", "saved old ones (.pacsave)")]
+                    let kinds: Vec<&str> = [(".pacnew", "new versions (.pacnew)"), (".pacsave", "saved old ones (.pacsave)"), (".dpkg-", "new versions (.dpkg-dist)"), (".ucf-", "new versions (.ucf-dist)")]
                         .into_iter()
                         .filter(|(kind, _)| files.iter().any(|file| file.path.contains(kind)))
                         .map(|(_, text)| text)
                         .collect();
                     let wait = if files.len() == 1 { "config file waits" } else { "config files wait" };
-                    wrapped(&mut lines, "configs", &format!("{} {wait}: {} · merge with pacdiff", thousands(files.len() as u64), kinds.join(" and ")), room, pal.warn);
+                    wrapped(&mut lines, "configs", &format!("{} {wait}: {}{}", thousands(files.len() as u64), kinds.join(" and "), if app.apt { "" } else { " · merge with pacdiff" }), room, pal.warn);
                     let mut files: Vec<&crate::app::ConfigFile> = files.iter().collect();
                     files.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| a.path.cmp(&b.path)));
                     for file in files.iter().take(8) {
@@ -837,7 +841,9 @@ fn tile_details(app: &App, tile: usize, room: usize, pal: &Palette) -> (&'static
             if let Some(preflight) = &app.preflight {
                 let (snapshot, color) = match preflight.snapshot_by.as_str() {
                     "snap-pac" => ("snap-pac takes one before each pacman transaction", pal.ok),
+                    "snapper" => ("snapper takes one before each apt transaction", pal.ok),
                     "omarchy-update" => ("omarchy-update takes one first · pacman -Syu takes none", pal.warn),
+                    _ if preflight.snapper_configured && app.apt => ("snapper set up, no apt hook", pal.warn),
                     _ if preflight.snapper_configured => ("snapper set up, no pacman hook · snap-pac adds one before each pacman transaction", pal.warn),
                     _ => ("snapper not set up", pal.warn),
                 };
@@ -851,7 +857,7 @@ fn tile_details(app: &App, tile: usize, room: usize, pal: &Palette) -> (&'static
                 };
                 lines.push(("space".into(), space, color));
             }
-            if app.stage_done_at[2].is_some() && app.news.is_empty() && !app.news_failed {
+            if app.stage_done_at[2].is_some() && app.news_checked && app.news.is_empty() && !app.news_failed {
                 let since = app.last_upgrade.as_deref().and_then(|iso| iso.get(5..10)).map(|day| format!(" since {day}")).unwrap_or_default();
                 lines.push(("news".into(), format!("none new{since}"), pal.ok));
             }
@@ -894,7 +900,7 @@ pub fn kernel_facts(app: &App, room: usize, pal: &Palette) -> Vec<(String, Strin
         let (reboot, color) = if kernel.reboot_pending {
             ("pending now".to_string(), pal.alert)
         } else if app.anatomy.as_ref().is_some_and(|anatomy| anatomy.reboot_requested) {
-            ("pending · requested by Omarchy".to_string(), pal.alert)
+            (format!("pending · requested by {}", if app.apt { "an update" } else { "Omarchy" }), pal.alert)
         } else if !after.is_empty() {
             (reboot_reason(&after), pal.warn)
         } else {
@@ -947,7 +953,7 @@ pub fn overlay_details(app: &App, room: usize, pal: &Palette) -> Option<Details>
             let updates = app.visible_updates();
             let update = updates.get(app.lists[0].selected.min(updates.len().saturating_sub(1)))?;
             title = update.name.clone();
-            let deps = app.anatomy.as_ref().and_then(|anatomy| anatomy.deps.get(&update.name));
+            let deps = app.anatomy.as_ref().filter(|_| update.source != "snap").and_then(|anatomy| anatomy.deps.get(&update.name));
             let commit = update.bump == "commit";
             lines.push((if commit { "commit" } else { "version" }.into(), format!("{} → {}", update.old, update.new), pal.ink));
             let risk_color = match update.risk.as_str() {
@@ -960,8 +966,9 @@ pub fn overlay_details(app: &App, room: usize, pal: &Palette) -> Option<Details>
             if !update.bump.is_empty() && !commit && !update.reason.contains(update.bump.as_str()) {
                 lines.push(("jump".into(), update.bump.clone(), pal.ink));
             }
-            lines.push(("source".into(), update.source.clone(), pal.ink));
+            lines.push(("source".into(), update.origin().to_string(), pal.ink));
             match update.source.as_str() {
+                "snap" => lines.push(("update with".into(), format!("snap refresh {}", update.name), pal.ink)),
                 "flatpak" => lines.push(("update with".into(), format!("flatpak update {}", update.name), pal.ink)),
                 "mise" => lines.push(("update with".into(), format!("mise upgrade {}", update.name), pal.ink)),
                 _ => {}
@@ -984,10 +991,14 @@ pub fn overlay_details(app: &App, room: usize, pal: &Palette) -> Option<Details>
                 lines.push(("reboot".into(), "needed after this update".into(), pal.warn));
             }
             if let Some(cached) = app.anatomy.as_ref().and_then(|anatomy| anatomy.cached.as_ref()).filter(|_| matches!(update.source.as_str(), "repo" | "aur")) {
-                lines.push(match cached.get(&update.name) {
-                    Some(cache) => ("rollback".into(), format!("{} in the {cache} cache", update.old), pal.ink),
-                    None => ("rollback".into(), format!("{} not in a package cache", update.old), pal.warn),
-                });
+                match cached.get(&update.name) {
+                    Some(cache) => lines.push(("rollback".into(), format!("{} in the {cache} cache", update.old), pal.ink)),
+                    None if app.apt => {}
+                    None => lines.push(("rollback".into(), format!("{} not in a package cache", update.old), pal.warn)),
+                }
+            }
+            if update.source == "snap" {
+                lines.push(("rollback".into(), format!("snap revert {}", update.name), pal.ink));
             }
             if let Some(deps) = deps {
                 let along: Vec<&str> = app.sorted_updates().into_iter().map(|other| other.name.as_str()).filter(|name| deps.depends_on.iter().chain(&deps.required_names).any(|dep| dep == name)).collect();
@@ -1034,7 +1045,7 @@ pub fn overlay_details(app: &App, room: usize, pal: &Palette) -> Option<Details>
                 let first = if problem.kind == "failed-unit" { problem.first.get(5..16).unwrap_or(first) } else { first.get(5..).unwrap_or(first) };
                 lines.push(("first seen".into(), first.to_string(), pal.ink));
                 if let Some((day, change)) = change {
-                    lines.push(("owner changed".into(), format!("{} · {}", day.get(5..).unwrap_or(day), change_text(change)), pal.ink));
+                    lines.push(("owner changed".into(), format!("{} · {}", day.get(5..).unwrap_or(day), change_text(app, change)), pal.ink));
                     if let Some(back) = way_back(change, pal) {
                         lines.push(("go back".into(), back.0, back.1));
                     }
@@ -1052,7 +1063,7 @@ pub fn overlay_details(app: &App, room: usize, pal: &Palette) -> Option<Details>
             }
             for (index, (file, package)) in problem.libraries.split('|').filter_map(|pair| pair.split_once(' ')).enumerate() {
                 let (text, color) = match app.updates.iter().find(|update| update.name == package) {
-                    Some(update) => (format!("{file} · {package} → {}", short_version(&update.new)), pal.teal),
+                    Some(update) => (format!("{file} · {package} → {}", target(&update.old, &update.new, app.apt)), pal.teal),
                     None => (format!("{file} · {package} · no update pending"), pal.ink),
                 };
                 lines.push((if index == 0 { "library" } else { "" }.into(), text, color));
@@ -1062,7 +1073,7 @@ pub fn overlay_details(app: &App, room: usize, pal: &Palette) -> Option<Details>
             }
             let status = match problem.status.as_str() {
                 "possibly-fixed" => match problem.update.split_once(' ').and_then(|(name, change)| change.split_once(" -> ").map(|(old, new)| (name, old, new))) {
-                    Some((name, old, new)) => format!("the owner has an update: {name}  {}", versions(old, new, 60)),
+                    Some((name, old, new)) => format!("the owner has an update: {name}  {}", versions(old, new, 60, app.apt)),
                     None => format!("the owner has an update: {}", problem.update),
                 },
                 "config" => "a configuration error, no package can fix it".into(),
@@ -1092,7 +1103,7 @@ pub fn overlay_details(app: &App, room: usize, pal: &Palette) -> Option<Details>
                 lines.push(("program".into(), event.program.clone(), pal.ink));
             }
             if event.source == Source::Pacman {
-                lines.push(("source".into(), "pacman log".into(), pal.ink));
+                lines.push(("source".into(), format!("{} log", app.manager()), pal.ink));
             } else {
                 lines.push(("source".into(), "journal".into(), pal.ink));
                 let priority = match event.priority.as_str() {
@@ -1113,14 +1124,14 @@ pub fn overlay_details(app: &App, room: usize, pal: &Palette) -> Option<Details>
             let since = app.since.as_deref().and_then(|since| since.get(5..10)).map(|day| format!(" since {day}")).unwrap_or_default();
             if event_problems(app, event).is_empty() && !event.package.is_empty() {
                 lines.push(match app.updates.iter().find(|update| update.name == event.package) {
-                    Some(update) => ("owner".into(), format!("{} → {}", event.package, short_version(&update.new)), pal.teal),
+                    Some(update) => ("owner".into(), format!("{} → {}", event.package, target(&update.old, &update.new, app.apt)), pal.teal),
                     None => ("owner".into(), format!("{} · no update pending", event.package), pal.label),
                 });
             }
             for (index, problem) in event_problems(app, event).into_iter().enumerate() {
                 let name = if event.source == Source::Pacman { "its problems" } else { "problem" };
                 lines.push((if index == 0 { name } else { "" }.into(), format!("{} × {} · {}{since}", thousands(problem.count), kind_label(&problem.kind), problem.subject), pal.teal));
-                let (owner, color) = owner_text(problem, pal);
+                let (owner, color) = owner_text(app, problem, pal);
                 lines.push((String::new(), owner, color));
             }
         }
@@ -1230,8 +1241,34 @@ pub fn bytes(value: u64) -> String {
     if unit == 0 || amount >= 100.0 { format!("{amount:.0} {}", units[unit]) } else { format!("{amount:.1} {}", units[unit]) }
 }
 
-pub(crate) fn versions(old: &str, new: &str, room: usize) -> String {
-    let (old, new) = (short_version(old), short_version(new));
+/// Two Debian versions without the distribution's part, like 1ubuntu0.3, when the rest differs.
+pub(crate) fn upstream<'a>(old: &'a str, new: &'a str) -> Option<(&'a str, &'a str)> {
+    let ((head_old, tail_old), (head_new, tail_new)) = (old.rsplit_once('-')?, new.rsplit_once('-')?);
+    let own = |tail: &str| tail.starts_with(|ch: char| ch.is_ascii_digit()) && tail.contains(|ch: char| !ch.is_ascii_digit() && ch != '.');
+    (head_old != head_new && !head_old.is_empty() && !head_new.is_empty() && (own(tail_old) || own(tail_new))).then_some((head_old, head_new))
+}
+
+fn revision_only(old: &str, new: &str) -> bool {
+    let upstream = |version: &str| version.rsplit_once('-').map_or(version.len(), |(head, _)| head.len());
+    old[..upstream(old)] == new[..upstream(new)]
+}
+
+/// Both versions without what does not count; apt has no rebuilds, so a change of the revision alone stays whole.
+fn shortened<'a>(old: &'a str, new: &'a str, apt: bool) -> (&'a str, &'a str) {
+    if apt && revision_only(old, new) { (old, new) } else { upstream(old, new).unwrap_or((short_version(old), short_version(new))) }
+}
+
+fn target<'a>(old: &str, new: &'a str, apt: bool) -> &'a str {
+    if apt && revision_only(old, new) { new } else { short_version(new) }
+}
+
+pub(crate) fn moved(old: &str, new: &str, apt: bool) -> String {
+    let (old, new) = shortened(old, new, apt);
+    format!("{old} → {new}")
+}
+
+pub(crate) fn versions(old: &str, new: &str, room: usize, apt: bool) -> String {
+    let (old, new) = shortened(old, new, apt);
     if old == new {
         return fit(&format!("{old} rebuild"), room);
     }
@@ -1324,19 +1361,25 @@ pub fn eye_log(app: &App) -> (Vec<(String, String, usize)>, bool) {
     let mut lines: Vec<(String, String)> = Vec::new();
     let kind = |name: &str| app.problems.iter().filter(|problem| problem.kind == name).map(|problem| problem.count).sum::<u64>();
     if let Some(last) = &app.last_upgrade {
-        lines.push(("› pacman.log".into(), crate::motion::upgrade_tail(Some(last))));
+        lines.push((crate::motion::log_name(app.apt).into(), crate::motion::upgrade_tail(Some(last))));
     }
     if app.stage_done_at[0].is_some() {
-        lines.push(("› checkupdates".into(), counted(app.source_updates("repo") as u64, "update", "updates")));
-        lines.push(("› yay -Qua".into(), format!("{} aur", app.source_updates("aur"))));
-        for (source, command) in [("flatpak", "› flatpak remote-ls --updates"), ("mise", "› mise outdated")] {
+        lines.push((format!("› {}", crate::motion::command_of("checking repository updates", app.apt)), counted(app.source_updates("repo") as u64, "update", "updates")));
+        if !app.apt {
+            lines.push(("› yay -Qua".into(), format!("{} aur", app.source_updates("aur"))));
+        }
+        for (source, command) in [("snap", "› snap refresh --list"), ("flatpak", "› flatpak remote-ls --updates"), ("mise", "› mise outdated")] {
             if app.checked_sources.iter().any(|checked| checked == source) {
                 lines.push((command.into(), counted(app.source_updates(source) as u64, "update", "updates")));
             }
         }
     }
     if app.stage_done_at[1].is_some() {
-        lines.push(("› coredumpctl list".into(), counted(kind("crash"), "crash", "crashes")));
+        match app.crash_reports.as_str() {
+            "none" => {}
+            "apport" => lines.push(("› ls /var/crash".into(), counted(kind("crash"), "crash", "crashes"))),
+            _ => lines.push(("› coredumpctl list".into(), counted(kind("crash"), "crash", "crashes"))),
+        }
         lines.push(("› journalctl -p err".into(), counted(kind("journal"), "error", "errors")));
         lines.push(("› systemctl --failed".into(), counted(kind("failed-unit"), "unit", "units")));
         if let Some(errors) = app.health.config_errors {
@@ -1353,12 +1396,12 @@ pub fn eye_log(app: &App) -> (Vec<(String, String, usize)>, bool) {
         lines.push(("› hyprctl version".into(), format!("v{running}")));
     }
     if let Some(anatomy) = &app.anatomy {
-        lines.push(("› pacman -Q".into(), format!("{} · {}", thousands(anatomy.packages), counted(anatomy.orphans, "orphan", "orphans"))));
+        lines.push((format!("› {}", crate::motion::command_of("listing installed packages", app.apt)), format!("{} · {}", thousands(anatomy.packages), counted(anatomy.orphans, "orphan", "orphans"))));
         if let Some(freeable) = anatomy.cache_freeable_bytes {
-            lines.push(("› paccache -dk1".into(), format!("{} freeable", bytes(freeable))));
+            lines.push((format!("› {}", crate::motion::command_of("measuring the package cache", app.apt)), format!("{} freeable", bytes(freeable))));
         }
     }
-    if app.stage_done_at[2].is_some() {
+    if app.stage_done_at[2].is_some() && app.news_checked {
         let news = if app.news_failed { "failed".to_string() } else if app.news.is_empty() { "none new".to_string() } else { format!("{} new", app.news.len()) };
         lines.push(("› curl archlinux.org/feeds/news".into(), news));
     }
@@ -1368,7 +1411,7 @@ pub fn eye_log(app: &App) -> (Vec<(String, String, usize)>, bool) {
     let mut typing = false;
     if app.finished_at.is_none() {
         if let Some(step) = app.steps.last().filter(|step| step.ended.is_none()) {
-            lines.push((format!("› {}", crate::motion::command_of(&step.label)), String::new()));
+            lines.push((format!("› {}", crate::motion::command_of(&step.label, app.apt)), String::new()));
             typing = true;
         }
     } else {
@@ -1438,16 +1481,35 @@ mod tests {
 
     #[test]
     fn versions_shorten_to_the_changed_part_and_sizes_stay_short() {
-        assert_eq!(versions("610.57.04-1", "615.78.08-1", 30), "610.57.04 → 615.78.08");
-        assert_eq!(versions("610.57.04-1", "615.78.08-1", 18), "610.57 → 615.78");
-        assert_eq!(versions("6.17.2.arch1-1", "6.17.4.arch1-1", 18), "6.17.2 → 6.17.4");
-        assert_eq!(versions("1:25.2.4-1", "1:25.2.4-2", 18), "1:25.2.4 rebuild");
-        assert_eq!(versions("1:1.2.74-1", "1:1.2.75-1", 18), "…74 → 1:1.2.75");
-        assert_eq!(versions("141.0.7390.54-1", "142.0.7444.59-1", 18), "141.0 → 142.0");
-        assert_eq!(versions("141.0.7390.54-1", "142.0.7444.59-1", 24), "141.0.7390 → 142.0.7444");
-        assert_eq!(versions("2026.10.21-1", "2026.10.24-1", 21), "…21 → 2026.10.24");
-        assert_eq!(versions("1.0ä-1", "2.0ö-1", 6), "1 → 2");
-        assert_eq!(versions("a.b-1", "c.b-1", 4).chars().count(), 4);
+        assert_eq!(versions("610.57.04-1", "615.78.08-1", 30, false), "610.57.04 → 615.78.08");
+        assert_eq!(versions("610.57.04-1", "615.78.08-1", 18, false), "610.57 → 615.78");
+        assert_eq!(versions("6.17.2.arch1-1", "6.17.4.arch1-1", 18, false), "6.17.2 → 6.17.4");
+        assert_eq!(versions("1:25.2.4-1", "1:25.2.4-2", 18, false), "1:25.2.4 rebuild");
+        assert_eq!(versions("1:1.2.74-1", "1:1.2.75-1", 18, false), "…74 → 1:1.2.75");
+        assert_eq!(versions("141.0.7390.54-1", "142.0.7444.59-1", 18, false), "141.0 → 142.0");
+        assert_eq!(versions("141.0.7390.54-1", "142.0.7444.59-1", 24, false), "141.0.7390 → 142.0.7444");
+        assert_eq!(versions("2026.10.21-1", "2026.10.24-1", 21, false), "…21 → 2026.10.24");
+        assert_eq!(versions("1.0ä-1", "2.0ö-1", 6, false), "1 → 2");
+        assert_eq!(versions("a.b-1", "c.b-1", 4, false).chars().count(), 4);
+    }
+
+    #[test]
+    fn debian_versions_drop_the_part_of_the_distribution_only_when_the_rest_differs() {
+        assert_eq!(versions("26.0.8-1ubuntu0.3", "26.2.4-1ubuntu1~26.04.1", 60, false), "26.0.8 → 26.2.4");
+        assert_eq!(moved("259.5-0ubuntu3.4", "259.9-0ubuntu0.1", true), "259.5 → 259.9");
+        assert_eq!(versions("6.12.48-1", "6.12.57-1+deb13u1", 60, false), "6.12.48 → 6.12.57");
+        assert_eq!(versions("2.4.8-4ubuntu3.1", "2.4.8-4ubuntu3.2", 60, false), "2.4.8-4ubuntu3.1 → 2.4.8-4ubuntu3.2");
+        assert_eq!(versions("7.0.0-30.30", "7.0.0-56.56", 60, true), "7.0.0-30.30 → 7.0.0-56.56");
+        assert_eq!(versions("7.0.0-30.30", "7.0.0-56.56", 20, true), "7.0.0-30 → 7.0.0-56");
+        assert_eq!(versions("2.41-12", "2.41-13", 60, true), "2.41-12 → 2.41-13");
+        assert_eq!(moved("2.41-12", "2.41-13", true), "2.41-12 → 2.41-13");
+        assert_eq!(versions("3.6-6", "3.6-6ubuntu0.1", 60, true), "3.6-6 → 3.6-6ubuntu0.1");
+        assert_eq!(target("3.6-6ubuntu1", "3.6-7", true), "3.6-7");
+        assert_eq!(versions("6.17.0-30.30", "7.0.0-56.56", 60, true), "6.17.0 → 7.0.0");
+        assert_eq!((target("7.0.0-30.30", "7.0.0-56.56", true), target("6.17.0-30.30", "7.0.0-56.56", true), target("1:25.2.4-1", "1:25.2.4-2", false)), ("7.0.0-56.56", "7.0.0", "1:25.2.4"));
+        for (old, new) in [("610.57.04-1", "615.78.08-1"), ("4.0.6-1", "4.5.0rc3-1.1"), ("3.2.1ubuntu0.1", "3.2.2ubuntu0.1"), ("3.14.0-rc1", "3.14.1-rc2"), ("temurin-21.0.8+9", "temurin-21.0.9+10")] {
+            assert_eq!(upstream(old, new), None, "{old} {new}");
+        }
     }
 
     #[test]

@@ -41,7 +41,7 @@ Run what CI runs before asking to commit:
 cd tui
 cargo clippy --locked --release --all-targets -- -D warnings
 cargo test --locked --release
-cd .. && shellcheck --severity=warning bin/rumb-scan tui/export-themes
+cd .. && shellcheck --severity=warning bin/rumb-scan tui/export-themes .github/check-apt.sh .github/build-deb.sh
 ```
 
 Verify a change on the real binary as well: `rumb --demo`, or a recorded stream played through a fake scanner (`RUMB_SCAN` points rumb at any script that prints the stream). Say what you did not check.

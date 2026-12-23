@@ -22,9 +22,16 @@ pub struct Update {
     pub download_bytes: Option<u64>,
     #[serde(default)]
     pub installed_delta_bytes: Option<i64>,
+    #[serde(default)]
+    pub security: bool,
 }
 
 impl Update {
+    /// Where the update comes from; security updates have a source of their own on Ubuntu and Debian.
+    pub fn origin(&self) -> &str {
+        if self.security { "security" } else { &self.source }
+    }
+
     pub fn risk_rank(&self) -> u8 {
         match self.risk.as_str() {
             "high" => 0,
@@ -289,6 +296,10 @@ impl Problem {
     pub fn fix_version(&self) -> &str {
         self.update.rsplit("-> ").next().unwrap_or("")
     }
+
+    pub fn old_version(&self) -> &str {
+        self.update.split(' ').nth(1).unwrap_or("")
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -512,6 +523,7 @@ pub struct App {
     pub last_upgrade: Option<String>,
     pub last_upgraded: Vec<String>,
     pub omarchy: bool,
+    pub apt: bool,
     pub since: Option<String>,
     pub updates: Vec<Update>,
     pub update_errors: Vec<String>,
@@ -523,6 +535,8 @@ pub struct App {
     pub boots: Vec<String>,
     pub news: Vec<News>,
     pub news_failed: bool,
+    pub news_checked: bool,
+    pub crash_reports: String,
     pub omarchy_notes: Option<OmarchyNotes>,
     pub omarchy_rc: Option<OmarchyRc>,
     pub preflight: Option<Preflight>,
@@ -590,6 +604,7 @@ impl App {
             last_upgrade: None,
             last_upgraded: Vec::new(),
             omarchy: false,
+            apt: false,
             since: None,
             updates: Vec::new(),
             update_errors: Vec::new(),
@@ -601,6 +616,8 @@ impl App {
             boots: Vec::new(),
             news: Vec::new(),
             news_failed: false,
+            news_checked: true,
+            crash_reports: String::new(),
             omarchy_notes: None,
             omarchy_rc: None,
             preflight: None,
@@ -653,9 +670,10 @@ impl App {
 
     pub fn apply(&mut self, event: Event, now: Instant) {
         match event {
-            Event::Start { last_upgrade, problems_since, now: scan_time, omarchy, last_upgraded } => {
+            Event::Start { last_upgrade, problems_since, now: scan_time, omarchy, last_upgraded, manager } => {
                 self.start_at.get_or_insert(now);
                 self.omarchy = omarchy;
+                self.apt = manager == "apt";
                 self.last_upgraded = last_upgraded;
                 self.scan_time = scan_time;
                 self.last_upgrade = last_upgrade;
@@ -730,6 +748,7 @@ impl App {
                 self.activity = field(&data, "activity")?;
                 self.boots = field(&data, "boots")?;
                 self.problem_errors = field(&data, "problem_check_errors")?;
+                self.crash_reports = field(&data, "crash_reports")?;
                 if let Some(errors) = data.get("config_errors").and_then(Value::as_u64) {
                     self.health.config_errors = Some(errors);
                 }
@@ -738,6 +757,7 @@ impl App {
             2 => {
                 self.news = field(&data, "news")?;
                 self.news_failed = field(&data, "news_check_failed")?;
+                self.news_checked = data.get("news_checked").and_then(Value::as_bool).unwrap_or(true);
                 self.omarchy_notes = data.get("omarchy_notes").cloned().and_then(|notes| serde_json::from_value(notes).ok());
                 self.omarchy_rc = data.get("omarchy_rc").cloned().and_then(|rc| serde_json::from_value(rc).ok());
             }
@@ -811,7 +831,20 @@ impl App {
             _ => {}
         }
         let clock = clock_now();
-        self.push_event(EventLine { at: now, clock, day: today(), source: Source::Pacman, ident: "pacman".into(), program: String::new(), message: line.to_string(), priority: String::new(), unit: String::new(), package: String::new() }, now);
+        self.push_event(EventLine { at: now, clock, day: today(), source: Source::Pacman, ident: self.manager().into(), program: String::new(), message: line.to_string(), priority: String::new(), unit: String::new(), package: String::new() }, now);
+    }
+
+    pub fn manager(&self) -> &'static str {
+        if self.apt { "apt" } else { "pacman" }
+    }
+
+    /// Whether the system keeps crash reports; Debian has none unless systemd-coredump or apport is installed.
+    pub fn crashes_known(&self) -> bool {
+        self.crash_reports != "none"
+    }
+
+    pub fn cache_clean(&self) -> &'static str {
+        if self.apt { "apt-get clean" } else { crate::page::CACHE_COMMAND }
     }
 
     pub fn transacting(&self) -> bool {
@@ -902,9 +935,13 @@ impl App {
         !self.update_errors.is_empty() || !self.problem_errors.is_empty() || self.news_failed
     }
 
+    pub fn security(&self) -> usize {
+        self.updates.iter().filter(|update| update.security).count()
+    }
+
     pub fn sorted_updates(&self) -> Vec<&Update> {
         let mut updates: Vec<&Update> = self.updates.iter().collect();
-        updates.sort_by(|a, b| a.risk_rank().cmp(&b.risk_rank()).then_with(|| a.name.cmp(&b.name)));
+        updates.sort_by(|a, b| a.risk_rank().cmp(&b.risk_rank()).then(b.security.cmp(&a.security)).then_with(|| a.name.cmp(&b.name)));
         updates
     }
 
@@ -932,7 +969,7 @@ impl App {
         let filter = self.lists[0].filter.to_lowercase();
         self.sorted_updates()
             .into_iter()
-            .filter(|update| filter.is_empty() || format!("{} {} {} {} {} {} {}", update.name, update.old, update.new, update.risk, update.bump, update.source, Subsystem::of(&update.name).label()).to_lowercase().contains(&filter))
+            .filter(|update| filter.is_empty() || format!("{} {} {} {} {} {} {}", update.name, update.old, update.new, update.risk, update.bump, update.origin(), Subsystem::of(&update.name).label()).to_lowercase().contains(&filter))
             .collect()
     }
 
