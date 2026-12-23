@@ -52,6 +52,7 @@ sudo apt install git make gcc jq rustup
 rustup default stable
 git clone https://github.com/HANCORE-linux/rumb && cd rumb
 make && sudo make install                  # install
+sudo usermod -aG systemd-journal $USER     # lets rumb read the system journal, after the next login
 git pull && make && sudo make install      # update
 sudo make uninstall                        # uninstall
 ```
@@ -63,7 +64,7 @@ Run `rumb`. The manual is `man rumb`.
 rumb draws its page as images.
 
 - foot, kitty and Ghostty are supported.
-- A terminal that cannot show images, such as Alacritty, gets the page in characters: the tiles, the hardware load, the lists and the windows, without the eye. Ubuntu's own terminal shows the page in characters; `sudo apt install foot` brings one that shows the eye.
+- A terminal that cannot show images, such as Alacritty, gets the page in characters: the tiles, the hardware load, the lists and the windows, without the eye. The terminals that come with Ubuntu and Debian show the page in characters; `sudo apt install foot` brings one that shows the eye.
 - Other terminals are untested.
 
 The window needs at least 80×24 characters. The eye appears from about 150×44, depending on the font; a smaller window shows the values as lines and one list at a time.

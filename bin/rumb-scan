@@ -1052,6 +1052,7 @@ apt_kernel() {
     awk -v end="-$flavour" '$1 == "ii" && substr($2, length($2) - length(end) + 1) == end { release = $2; sub(/^linux-image-(unsigned-)?/, "", release); print release, $2 }' | sort -V | tail -n 1)
   [[ -n $newest ]] || return 0
   kernel_installed=$newest
+  kernel_pkg=$(apt_kernel_package "$kernel_pkg")
   if [[ $newest != "$kernel_running" && $(printf '%s\n' "$newest" "$kernel_running" | sort -V | tail -n 1) == "$newest" ]]; then
     reboot_pending=true
   fi
