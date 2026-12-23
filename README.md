@@ -33,6 +33,16 @@ sudo make uninstall                        # uninstall
 
 `make install` puts rumb in `/usr/local`, and `/usr/local/bin` comes before `/usr/bin` in `PATH`. Before you switch to the Omarchy package, run `sudo make uninstall` in the `rumb` folder (clone it again if it is gone), or `rumb` keeps starting the old copy.
 
+## Ubuntu 26.04 and Debian 13
+
+Download `rumb_…_amd64.deb` from the [latest release](https://github.com/HANCORE-linux/rumb/releases/latest), then:
+
+```sh
+sudo apt install ./rumb_*_amd64.deb        # install, or update with a newer file
+sudo usermod -aG systemd-journal $USER     # only on Debian: lets rumb read the system journal, after the next login
+sudo apt remove rumb                       # uninstall
+```
+
 ## Ubuntu 26.04, from source
 
 ```sh
