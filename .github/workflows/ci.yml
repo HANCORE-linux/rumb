@@ -30,13 +30,34 @@ jobs:
       - run: cargo clippy --locked --release --all-targets -- -D warnings
       - run: cargo test --locked --release
 
+  apt:
+    strategy:
+      matrix:
+        include:
+          - image: ubuntu:26.04
+            packages: git make cargo jq
+          - image: debian:13
+            packages: git make gcc jq rustup
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
+    steps:
+      - name: Install the packages the README names
+        run: apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ${{ matrix.packages }}
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - if: matrix.image == 'debian:13'
+        run: rustup default stable
+      - run: make && make install
+      - run: .github/check-apt.sh
+
   scripts:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - run: shellcheck --severity=warning bin/rumb-scan tui/export-themes
+      - run: shellcheck --severity=warning bin/rumb-scan tui/export-themes .github/check-apt.sh
 
   version:
     if: startsWith(github.ref, 'refs/tags/v')
