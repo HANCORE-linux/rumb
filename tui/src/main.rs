@@ -2474,6 +2474,9 @@ mod tests {
         app.apply(stage("updates", json!({"updates": [update("aaa", "low", false), update("openssl", "low", true), update("systemd", "high", false), update("curl", "medium", true)], "checked": ["repo"]})), now);
         assert_eq!(stage::tile(&app, 0, &pal, now).sub, "2 security  ·  1 high  ·  1 medium");
         assert_eq!(app.sorted_updates().iter().map(|update| update.name.as_str()).collect::<Vec<_>>(), ["systemd", "curl", "openssl", "aaa"]);
+        let mut calm = apt_app("apport");
+        calm.apply(stage("updates", json!({"updates": [update("curl", "medium", true), update("openssl", "low", true)], "checked": ["repo"]})), now);
+        assert_eq!(stage::tile(&calm, 0, &pal, now).sub, "2 security  ·  1 medium");
         let lines = window(&app);
         assert!(line_at(&lines, "2 · curl, openssl") < line_at(&lines, "systemd"), "{lines:?}");
         app.lists[0].filter = "security".into();

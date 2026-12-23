@@ -1906,12 +1906,18 @@ echo "${bold}rumb${reset}  ${dim}update forecast${reset}"
 echo
 
 # Pending updates, riskiest first
+declare -A secure=()
+while IFS= read -r name; do
+  secure[$name]=1
+done < <(jq -r '.updates[] | select(.security).name' "$tmp/forecast.json")
 read -r total high medium < <(jq -r '.summary | "\(.updates) \(.high_risk) \(.medium_risk)"' "$tmp/forecast.json")
-echo "${bold}Pending updates${reset} ${dim}($total: $high high, $medium medium risk)${reset}"
+security_count=""
+((${#secure[@]})) && security_count="${#secure[@]} security, "
+echo "${bold}Pending updates${reset} ${dim}($total: $security_count$high high, $medium medium risk)${reset}"
 if ((total == 0 && ${#update_errors[@]} == 0)); then
   echo "  none"
 fi
-name_width=$(awk -F'\x1f' '{ n = length($1) + ($4 == "aur" || $4 == "mise" ? 6 : $4 == "flatpak" ? 10 : $4 == "snap" ? 7 : 0); if (n > max) max = n } END { print max + 0 }' "$tmp/updates.tsv")
+name_width=$(awk -F'\x1f' -v secure="${#secure[@]}" '{ n = length($1) + ($4 == "aur" || $4 == "mise" ? 6 : $4 == "flatpak" ? 10 : $4 == "snap" ? 7 : $4 == "repo" && secure ? 11 : 0); if (n > max) max = n } END { print max + 0 }' "$tmp/updates.tsv")
 for risk in high medium low; do
   case $risk in
     high) color=$red label="HIGH  " ;;
@@ -1926,6 +1932,7 @@ for risk in high medium low; do
       flatpak) suffix=" (Flatpak)" ;;
       mise) suffix=" (mise)" ;;
       snap) suffix=" (Snap)" ;;
+      repo) [[ -n ${secure[$name]:-} ]] && suffix=" (security)" ;;
     esac
     printf '  %s%s%s  %-*s  %s -> %s%s%s\n' "$color" "$label" "$reset" "$name_width" "$name$suffix" "$old" "$new" \
       "${reason:+  $dim}" "${reason:+$reason$reset}"

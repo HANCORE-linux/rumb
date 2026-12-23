@@ -651,14 +651,17 @@ fn deps(canvas: &mut Canvas, w: f32, name: &str, needs: &Side, needed: &Side) {
     let mark = legend - 14.0 * canvas.advance(12.5) - 12.0;
     canvas.rect(mark, y2 - 5.0, 5.0, 10.0, pal.relation);
     canvas.right(legend, y2, 12.5, pal.ink2, "in this update");
-    for (part, from, stop) in [(needs, 16.0, middle - 30.0), (needed, middle + half + 20.0, legend - 134.0)] {
-        let (mut x, mut shown) = (from, 0u64);
+    for (part, from, least, stop) in [(needs, 16.0, 16.0, middle - 30.0), (needed, middle + half + 20.0, middle + 30.0, legend - 134.0)] {
+        let more = if part.count > 1 { format!("+{} more", part.count - 1).chars().count() as f32 * 7.7 } else { 0.0 };
+        let first = part.names.first().map_or(0.0, |(name, _)| name.chars().count() as f32 * 7.7 + 12.0);
+        let (mut x, mut shown) = (from.min(stop - first - more).max(least), 0u64);
         for (name, lit) in part.names.iter().take(3) {
+            let name = if shown == 0 { cut(name, stop - more - 12.0 - x, 7.7) } else { name.clone() };
             let wide = name.chars().count() as f32 * 7.7 + 12.0;
             if shown > 0 && x + wide > stop - 40.0 {
                 break;
             }
-            canvas.left(x, y2, 12.5, if *lit { pal.relation } else { pal.ink2 }, name);
+            canvas.left(x, y2, 12.5, if *lit { pal.relation } else { pal.ink2 }, &name);
             x += wide;
             shown += 1;
         }
@@ -676,6 +679,25 @@ pub fn filled(pal: &crate::palette::Palette) -> Color {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_names_in_the_update_map_keep_clear_of_the_legend() {
+        let pal = crate::palette::Palette::paper();
+        let side = |name: &str, count: u64| Side { count, lit: 1, names: [name, "apt", "dpkg"].iter().take(count as usize).map(|name| (name.to_string(), true)).collect() };
+        for w in (480..=900).step_by(20) {
+            for name in ["apt", "libreoffice-calc", "libreoffice-sal-private-abi", "a-package-with-a-name-that-never-seems-to-end-at-all"] {
+                for count in [1, 2, 3, 54] {
+                    let mut canvas = Canvas::new(w, 100, 1.0, (0.0, 0.0), &pal).unwrap();
+                    canvas.rect(0.0, 0.0, w as f32, 100.0, pal.page);
+                    deps(&mut canvas, w as f32, "libreoffice-base-core", &side(name, count), &side(name, count));
+                    let mark = w as f32 - 16.0 - 14.0 * canvas.advance(12.5) - 12.0;
+                    let clear = |from: f32, to: f32| (from as u32..to as u32).all(|x| (70..84).all(|y| canvas.pixmap.pixel(x, y) == canvas.pixmap.pixel(1, 1)));
+                    assert!(clear(mark - 8.0, mark - 1.0), "{w} {name} {count}");
+                    assert!(clear(w as f32 * 0.5 - 6.0, w as f32 * 0.5 + 24.0), "{w} {name} {count}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn more_records_a_day_never_shine_less() {

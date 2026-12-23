@@ -18,6 +18,10 @@ expect() {
 }
 
 # The forecast plus the kernel from the event stream, which stays open until it is stopped.
+says() {
+  grep -qE -- "$1" "$work/report.txt" || { echo "Not in the report: $1"; cat "$work/report.txt"; exit 1; }
+}
+
 scan() {
   local stream kernel='"event":"done".*"label":"reading the running kernel"'
   "${user[@]}" rumb-scan --json >"$work/forecast.json"
@@ -70,6 +74,10 @@ expect '.manager == "apt" and .update_check_errors == [] and .news_checked == fa
 expect '.updates | any(.name == "rumb-probe" and .old == "1.0-1" and .new == "1.1-1" and .bump == "minor" and .source == "repo")'
 expect '.updates | map(select(.name | startswith("rumb-"))) | map({(.name): [.new, .security]}) | add == {"rumb-overtaken": ["1.2-1", true], "rumb-probe": ["1.1-1", null]}'
 expect '.kernel.package == "linux-image-probe" and .kernel.reboot_pending == false'
+"${user[@]}" rumb </dev/null >"$work/report.txt"
+says '^ +low +rumb-overtaken \(security\) +1\.0-1 -> 1\.2-1$'
+says '^ +low +rumb-probe +1\.0-1 -> 1\.1-1$'
+says "^Pending updates \\($(jq -r '"\(.updates | length): \(.updates | map(select(.security)) | length) security"' "$work/scan.json"), "
 
 apt-get update -qq 2>"$work/update.log" || { cat "$work/update.log"; exit 1; }
 waiting=$(LC_ALL=C apt-get -s full-upgrade | grep -c '^Inst [^ ]* \[')

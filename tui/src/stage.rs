@@ -816,7 +816,7 @@ fn pending(app: &App, tile: &mut Tile, pal: &Palette) {
     tile.big = page::counted(total as u64, "update", "updates");
     tile.sub = match app.security() {
         0 => format!("{high} high  ·  {medium} medium  ·  {low} low"),
-        security => format!("{security} security  ·  {high} high  ·  {medium} medium"),
+        security => [(security, "security"), (high, "high"), (medium, "medium")].iter().filter(|(count, _)| *count > 0).map(|(count, name)| format!("{count} {name}")).collect::<Vec<_>>().join("  ·  "),
     };
     let unit = total.div_ceil(48).max(1);
     if unit > 1 {
