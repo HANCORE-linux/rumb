@@ -48,18 +48,27 @@ offer() {
 
 running=$(uname -r)
 next=999.0-${running##*-}
-dpkg -i "$(package rumb-probe 1.0-1)" "$(package "linux-image-$running" 1.0-1)" "$(package linux-image-probe 1.0-1 "linux-image-$running")" >/dev/null
+dpkg -i "$(package rumb-probe 1.0-1)" "$(package rumb-overtaken 1.0-1)" "$(package "linux-image-$running" 1.0-1)" "$(package linux-image-probe 1.0-1 "linux-image-$running")" >/dev/null
 {
   offer rumb-probe 1.1-1
+  offer rumb-overtaken 1.2-1
   offer "linux-image-$next" 1.1-1
   offer linux-image-probe 1.1-1 "linux-image-$next"
 } >"$work/repo/Packages"
-echo "deb [trusted=yes] file:$work/repo ./" >/etc/apt/sources.list.d/rumb-probe.list
+security=dists/rumb-security/main/binary-$(dpkg --print-architecture)
+mkdir -p "$work/repo/$security"
+{
+  offer rumb-overtaken 1.1-1
+  offer rumb-probe 2.0-1
+} >"$work/repo/$security/Packages"
+printf 'Package: rumb-probe\nPin: version 2.0-1\nPin-Priority: -1\n' >/etc/apt/preferences.d/rumb-probe
+printf 'deb [trusted=yes] file:%s %s\n' "$work/repo" ./ "$work/repo" "rumb-security main" >/etc/apt/sources.list.d/rumb-probe.list
 
 echo "Scan with updates waiting"
 scan
 expect '.manager == "apt" and .update_check_errors == [] and .news_checked == false'
 expect '.updates | any(.name == "rumb-probe" and .old == "1.0-1" and .new == "1.1-1" and .bump == "minor" and .source == "repo")'
+expect '.updates | map(select(.name | startswith("rumb-"))) | map({(.name): [.new, .security]}) | add == {"rumb-overtaken": ["1.2-1", true], "rumb-probe": ["1.1-1", null]}'
 expect '.kernel.package == "linux-image-probe" and .kernel.reboot_pending == false'
 
 apt-get update -qq 2>"$work/update.log" || { cat "$work/update.log"; exit 1; }

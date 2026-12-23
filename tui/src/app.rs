@@ -22,9 +22,16 @@ pub struct Update {
     pub download_bytes: Option<u64>,
     #[serde(default)]
     pub installed_delta_bytes: Option<i64>,
+    #[serde(default)]
+    pub security: bool,
 }
 
 impl Update {
+    /// Where the update comes from; security updates have a source of their own on Ubuntu and Debian.
+    pub fn origin(&self) -> &str {
+        if self.security { "security" } else { &self.source }
+    }
+
     pub fn risk_rank(&self) -> u8 {
         match self.risk.as_str() {
             "high" => 0,
@@ -928,9 +935,13 @@ impl App {
         !self.update_errors.is_empty() || !self.problem_errors.is_empty() || self.news_failed
     }
 
+    pub fn security(&self) -> usize {
+        self.updates.iter().filter(|update| update.security).count()
+    }
+
     pub fn sorted_updates(&self) -> Vec<&Update> {
         let mut updates: Vec<&Update> = self.updates.iter().collect();
-        updates.sort_by(|a, b| a.risk_rank().cmp(&b.risk_rank()).then_with(|| a.name.cmp(&b.name)));
+        updates.sort_by(|a, b| a.risk_rank().cmp(&b.risk_rank()).then(b.security.cmp(&a.security)).then_with(|| a.name.cmp(&b.name)));
         updates
     }
 
@@ -958,7 +969,7 @@ impl App {
         let filter = self.lists[0].filter.to_lowercase();
         self.sorted_updates()
             .into_iter()
-            .filter(|update| filter.is_empty() || format!("{} {} {} {} {} {} {}", update.name, update.old, update.new, update.risk, update.bump, update.source, Subsystem::of(&update.name).label()).to_lowercase().contains(&filter))
+            .filter(|update| filter.is_empty() || format!("{} {} {} {} {} {} {}", update.name, update.old, update.new, update.risk, update.bump, update.origin(), Subsystem::of(&update.name).label()).to_lowercase().contains(&filter))
             .collect()
     }
 

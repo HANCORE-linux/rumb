@@ -534,6 +534,11 @@ fn tile_details(app: &App, tile: usize, room: usize, pal: &Palette) -> (&'static
     let mut lines: Vec<(String, String, Color)> = Vec::new();
     let name = match tile {
         0 => {
+            let secure: Vec<&str> = app.sorted_updates().into_iter().filter(|update| update.security).map(|update| update.name.as_str()).collect();
+            if !secure.is_empty() {
+                let more = if secure.len() > 24 { format!(", + {} more", secure.len() - 24) } else { String::new() };
+                wrapped(&mut lines, "security", &format!("{} · {}{more}", secure.len(), secure[..secure.len().min(24)].join(", ")), room, pal.ink);
+            }
             for (risk, color) in [("high", pal.alert), ("medium", pal.warn), ("low", pal.ink)] {
                 let mut chosen: Vec<&Update> = app.updates.iter().filter(|update| update.risk == risk || risk == "low" && update.risk != "high" && update.risk != "medium").collect();
                 chosen.sort_by(|a, b| a.name.cmp(&b.name));
@@ -961,7 +966,7 @@ pub fn overlay_details(app: &App, room: usize, pal: &Palette) -> Option<Details>
             if !update.bump.is_empty() && !commit && !update.reason.contains(update.bump.as_str()) {
                 lines.push(("jump".into(), update.bump.clone(), pal.ink));
             }
-            lines.push(("source".into(), update.source.clone(), pal.ink));
+            lines.push(("source".into(), update.origin().to_string(), pal.ink));
             match update.source.as_str() {
                 "snap" => lines.push(("update with".into(), format!("snap refresh {}", update.name), pal.ink)),
                 "flatpak" => lines.push(("update with".into(), format!("flatpak update {}", update.name), pal.ink)),

@@ -2462,6 +2462,25 @@ mod tests {
     }
 
     #[test]
+    fn security_updates_are_counted_named_and_found() {
+        let now = Instant::now();
+        let pal = palette::Palette::paper();
+        let update = |name: &str, risk: &str, security: bool| json!({"name": name, "old": "1.0-1", "new": "1.1-1", "source": "repo", "bump": "minor", "risk": risk, "security": security});
+        let mut app = apt_app("apport");
+        assert_eq!(stage::tile(&app, 0, &pal, now).sub, "1 high  ·  1 medium  ·  0 low");
+        app.tile = Some(0);
+        app.overlay = true;
+        assert!(!window(&app).iter().any(|line| line.starts_with("security")));
+        app.apply(stage("updates", json!({"updates": [update("aaa", "low", false), update("openssl", "low", true), update("systemd", "high", false), update("curl", "medium", true)], "checked": ["repo"]})), now);
+        assert_eq!(stage::tile(&app, 0, &pal, now).sub, "2 security  ·  1 high  ·  1 medium");
+        assert_eq!(app.sorted_updates().iter().map(|update| update.name.as_str()).collect::<Vec<_>>(), ["systemd", "curl", "openssl", "aaa"]);
+        let lines = window(&app);
+        assert!(line_at(&lines, "2 · curl, openssl") < line_at(&lines, "systemd"), "{lines:?}");
+        app.lists[0].filter = "security".into();
+        assert_eq!(app.visible_updates().iter().map(|update| update.origin()).collect::<Vec<_>>(), ["security", "security"]);
+    }
+
+    #[test]
     fn a_new_ubuntu_kernel_is_not_called_a_rebuild() {
         let now = Instant::now();
         let kernel = |app: &mut App| {

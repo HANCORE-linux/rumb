@@ -179,7 +179,7 @@ pub fn report(app: &App) -> String {
                 cell(&update.new),
                 cell(&update.bump),
                 Subsystem::of(&update.name).label(),
-                cell(&update.source),
+                cell(update.origin()),
                 update.download_bytes.map(bytes).unwrap_or_default(),
                 cell(&update.reason)
             );

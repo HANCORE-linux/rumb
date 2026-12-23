@@ -300,7 +300,7 @@ cache_index() {
 }
 
 add_update() {
-  local name=$1 old=$2 new=$3 source=$4 kind=${5:-} security=${6:-} risk reason=""
+  local name=$1 old=$2 new=$3 source=$4 kind=${5:-} risk reason=""
 
   [[ -n $kind ]] || kind=$(bump_kind "$old" "$new")
   if is_core "$name"; then
@@ -322,7 +322,6 @@ add_update() {
 
   [[ $source == repo || $source == aur || $source == snap ]] && pending[$name]="$old -> $new"
   printf '%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\n' "$name" "$old" "$new" "$source" "$kind" "$risk" "$reason" >>"$tmp/updates.tsv"
-  [[ -z $security ]] || printf '%s\n' "$name" >>"$tmp/security.txt"
 }
 
 parse_updates() {
@@ -560,7 +559,8 @@ emit_start
 # the system runs, and reads what a full upgrade would install. A repository that refuses the user
 # keeps the list the system has.
 apt_updates() {
-  local line refused upgrade='^Inst ([^ ]+) \[([^]]+)\] \(([^ ]+) ([^[]*)'
+  local line refused upgrade='^Inst ([^ ]+) \[([^]]+)\] \(([^ ]+) '
+  local -a names=()
   if ! mkdir -p "$apt_dir/lists/partial" "$apt_dir/cache/archives/partial" 2>/dev/null; then
     update_errors+=(repo)
     return
@@ -587,12 +587,21 @@ apt_updates() {
   [[ -s $tmp/apt.txt ]] || LC_ALL=C apt-get -c "$apt_dir/apt.conf" -s full-upgrade >"$tmp/apt.txt" 2>/dev/null
   while IFS= read -r line; do
     [[ $line =~ $upgrade ]] || continue
-    if [[ ${BASH_REMATCH[4],,} == *security* ]]; then
-      add_update "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" repo "" security
-    else
-      add_update "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" repo
-    fi
+    names+=("${BASH_REMATCH[1]}")
+    add_update "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" repo
   done <"$tmp/apt.txt"
+  ((${#names[@]})) && apt_security "${names[@]}" >"$tmp/security.txt"
+}
+
+# The packages whose update brings a security update, also when a later version from elsewhere
+# has overtaken it.
+apt_security() {
+  LC_ALL=C apt-cache -c "$apt_dir/apt.conf" policy -- "$@" 2>/dev/null | awk '
+    /^[^ ]/ { name = $1; sub(/:$/, "", name); newer = 0; next }
+    $1 == "Candidate:" { candidate = $2 }
+    /^     [^ ]/ && $1 == candidate { newer = 1 }
+    /^ \*\*\* / { newer = 0 }
+    newer && $1 ~ /^-?[0-9]+$/ && $3 ~ /-security\// { newer = 0; print name }'
 }
 
 # Download size and installed-size change of the updates in repo_names

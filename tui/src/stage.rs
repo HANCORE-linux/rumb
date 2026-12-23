@@ -814,7 +814,10 @@ fn pending(app: &App, tile: &mut Tile, pal: &Palette) {
         tile.right = page::bytes(app.download_bytes());
     }
     tile.big = page::counted(total as u64, "update", "updates");
-    tile.sub = format!("{high} high  ·  {medium} medium  ·  {low} low");
+    tile.sub = match app.security() {
+        0 => format!("{high} high  ·  {medium} medium  ·  {low} low"),
+        security => format!("{security} security  ·  {high} high  ·  {medium} medium"),
+    };
     let unit = total.div_ceil(48).max(1);
     if unit > 1 {
         tile.right.push_str(&format!("  ·  1 bar ≤ {unit}"));
@@ -1132,7 +1135,7 @@ pub fn list(app: &App, pane: Pane, rows: usize, blank: bool, pal: &Palette, now:
     list.rows = match pane {
         Pane::Updates => app.visible_updates()[start..stop]
             .iter()
-            .map(|update| Row::Update { name: update.name.clone(), versions: [update.old.clone(), update.new.clone()], source: update.source.clone(), risk: update.risk.clone(), color: [pal.alert, pal.warn, pal.ink2][usize::from(update.risk_rank().min(2))] })
+            .map(|update| Row::Update { name: update.name.clone(), versions: [update.old.clone(), update.new.clone()], source: update.origin().to_string(), risk: update.risk.clone(), color: [pal.alert, pal.warn, pal.ink2][usize::from(update.risk_rank().min(2))] })
             .collect(),
         Pane::Problems => {
             let related = app.visible_updates().get(app.lists[0].selected).map(|update| update.name.clone()).unwrap_or_default();
