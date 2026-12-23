@@ -567,11 +567,12 @@ pub fn details(app: &App, room: usize, pal: &Palette) -> Option<Detail> {
         let bars: Vec<(String, u16, u16)> = days.iter().rev().map(|day| (day.date.get(5..).unwrap_or_default().to_string(), part(day.crashes + day.errors), part(day.crashes))).collect();
         let chosen = days.len() - 1 - app.chosen_day();
         let day = days[app.chosen_day()];
+        let errors = page::counted(day.errors, "error", "errors");
         return Some(Detail {
             title: format!("PROBLEMS  ·  {}", bars[chosen].0),
-            right: format!("{}  ·  {}", page::counted(day.crashes, "crash", "crashes"), page::counted(day.errors, "error", "errors")),
+            right: if app.crashes_known() { format!("{}  ·  {errors}", page::counted(day.crashes, "crash", "crashes")) } else { errors },
             facts,
-            bars: Some(Bars { name: "CRASHES AND ERRORS PER DAY", unit: format!("full bar = {}", page::thousands(most)), bars, chosen: Some(chosen) }),
+            bars: Some(Bars { name: if app.crashes_known() { "CRASHES AND ERRORS PER DAY" } else { "ERRORS PER DAY" }, unit: format!("full bar = {}", page::thousands(most)), bars, chosen: Some(chosen) }),
             ..Detail::default()
         });
     }
@@ -584,7 +585,8 @@ pub fn details(app: &App, room: usize, pal: &Palette) -> Option<Detail> {
         _ => &[],
     };
     if !listed.is_empty() {
-        facts.retain(|(name, ..)| !listed.contains(&name.as_str()));
+        let shortened = app.focus == Pane::Updates && app.visible_updates().get(app.lists[0].selected).is_some_and(|update| page::upstream(&update.old, &update.new).is_some());
+        facts.retain(|(name, ..)| !listed.contains(&name.as_str()) || shortened && name == "version");
         for (name, value, _) in &mut facts {
             if name == "risk"
                 && let Some((_, reason)) = value.split_once(" · ")
@@ -760,7 +762,7 @@ pub fn header(app: &App, pal: &Palette) -> Header {
         let (text, color, dot) = if app.live_lost {
             ("live feed stopped", pal.alert, pal.alert)
         } else if app.transacting() {
-            ("pacman is running", pal.warn, pal.warn)
+            (if app.apt { "apt is running" } else { "pacman is running" }, pal.warn, pal.warn)
         } else {
             ("live", pal.ink, pal.ok)
         };
@@ -830,11 +832,17 @@ fn problems(app: &App, tile: &mut Tile, pal: &Palette) {
     let (crashes, errors) = days.iter().fold((0, 0), |sum, day| (sum.0 + day.0, sum.1 + day.1));
     let today = days.last().map_or(0, |day| day.0 + day.1);
     tile.right = page::counted(days.len() as u64, "day", "days");
-    tile.big = page::counted(crashes, "crash", "crashes");
+    let errors = page::counted(errors, "error", "errors");
+    if app.crashes_known() {
+        tile.big = page::counted(crashes, "crash", "crashes");
+        tile.sub = format!("{errors}  ·  {} today", page::thousands(today));
+    } else {
+        tile.big = errors;
+        tile.sub = format!("{} today", page::thousands(today));
+    }
     if crashes > 0 {
         tile.tone = pal.teal;
     }
-    tile.sub = format!("{}  ·  {} today", page::counted(errors, "error", "errors"), page::thousands(today));
     let peak = days.iter().map(|day| day.0 + day.1).max().unwrap_or(1).max(1) as f32;
     let bars = days
         .iter()
@@ -943,7 +951,7 @@ fn before(app: &App, tile: &mut Tile, pal: &Palette) {
     let count = |list: Option<usize>, name: &str| list.map(|count| format!("{count} {name}"));
     let anatomy = app.anatomy.as_ref();
     let parts = [
-        app.stage_done_at[2].map(|_| format!("{} manual", app.manual())),
+        app.stage_done_at[2].filter(|_| app.news_checked).map(|_| format!("{} manual", app.manual())),
         count(anatomy.and_then(|anatomy| anatomy.stale_programs.as_ref()).map(Vec::len), "restart"),
         count(anatomy.and_then(|anatomy| anatomy.config_files.as_ref()).map(Vec::len), "config"),
     ];
@@ -1028,7 +1036,7 @@ fn gaze(plan: &Layout, app: &App, motion: &Motion, pal: &Palette, now: Instant) 
 }
 
 fn deps(app: &App, update: Option<&&Update>) -> Context {
-    let Some((update, deps)) = update.and_then(|update| Some((update, app.anatomy.as_ref()?.deps.get(&update.name)?))) else { return Context::None };
+    let Some((update, deps)) = update.filter(|update| update.source != "snap").and_then(|update| Some((update, app.anatomy.as_ref()?.deps.get(&update.name)?))) else { return Context::None };
     let updating: HashSet<&str> = app.updates.iter().map(|update| update.name.as_str()).collect();
     let added: HashSet<&str> = deps.added.iter().map(String::as_str).collect();
     let side = |count: u64, names: &[String]| {
@@ -1078,7 +1086,7 @@ pub fn list(app: &App, pane: Pane, rows: usize, blank: bool, pal: &Palette, now:
     };
     let (title, columns, facts, context) = match pane {
         Pane::Updates => {
-            let sources: Vec<String> = [("aur", "AUR"), ("flatpak", "Flatpak"), ("mise", "mise")].iter().filter_map(|(source, name)| Some(app.source_updates(source)).filter(|count| *count > 0).map(|count| format!("{count} {name}"))).collect();
+            let sources: Vec<String> = [("aur", "AUR"), ("snap", "Snap"), ("flatpak", "Flatpak"), ("mise", "mise")].iter().filter_map(|(source, name)| Some(app.source_updates(source)).filter(|count| *count > 0).map(|count| format!("{count} {name}"))).collect();
             ("³  UPDATES", ["PACKAGE", "VERSION", "SOURCE", "RISK"].map(str::to_string), sources.join(" · "), deps(app, app.visible_updates().get(selected)))
         }
         Pane::Problems => {
@@ -1115,7 +1123,7 @@ pub fn list(app: &App, pane: Pane, rows: usize, blank: bool, pal: &Palette, now:
         Pane::Problems => "none found",
         Pane::Events => "no errors in the journal yet",
     };
-    let mut list = List { title, tabs: Vec::new(), right, typed, columns, context: if blank { Context::None } else { context }, rows: Vec::new(), message: message.to_string(), chosen: None, divided: false };
+    let mut list = List { title, tabs: Vec::new(), right, typed, columns, context: if blank { Context::None } else { context }, rows: Vec::new(), message: message.to_string(), chosen: None, divided: false, apt: app.apt };
     if !message.is_empty() {
         return list;
     }

@@ -132,7 +132,7 @@ pub fn report(app: &App) -> String {
         let reboot = if anatomy.reboot_pending {
             format!("pending, kernel {} is installed", clean(&anatomy.kernel_installed))
         } else if anatomy.reboot_requested {
-            "pending, requested by Omarchy".into()
+            format!("pending, requested by {}", if app.apt { "an update" } else { "Omarchy" })
         } else if !after.is_empty() {
             format!("after this update ({})", after.join(", "))
         } else {
@@ -143,6 +143,7 @@ pub fn report(app: &App) -> String {
     if let Some(preflight) = &app.preflight {
         let snapshot = match preflight.snapshot_by.as_str() {
             "snap-pac" => "snap-pac takes one before each pacman transaction",
+            "snapper" => "snapper takes one before each apt transaction",
             "omarchy-update" => "omarchy-update takes one first, pacman -Syu takes none",
             _ if preflight.snapper_configured => "snapper is set up, but nothing takes one before an update",
             _ => "none set up",
@@ -211,10 +212,10 @@ pub fn report(app: &App) -> String {
         }
         let _ = writeln!(out, "- installed: {}", thousands(anatomy.packages));
         let _ = writeln!(out, "- explicit: {}", thousands(anatomy.explicit));
-        let _ = writeln!(out, "- foreign: {}", thousands(anatomy.repos.get("aur").copied().unwrap_or(0)));
+        let _ = writeln!(out, "- foreign: {}", thousands(anatomy.repos.get(if app.apt { "local" } else { "aur" }).copied().unwrap_or(0)));
         let _ = writeln!(out, "- orphans: {}", thousands(anatomy.orphans));
-        let freeable = anatomy.cache_freeable_bytes.map(|freeable| format!(", {} freeable with {}", bytes(freeable), crate::page::CACHE_COMMAND)).unwrap_or_default();
-        let _ = writeln!(out, "- pacman cache: {}{freeable}", bytes(anatomy.cache_bytes));
+        let freeable = anatomy.cache_freeable_bytes.map(|freeable| format!(", {} freeable with {}", bytes(freeable), app.cache_clean())).unwrap_or_default();
+        let _ = writeln!(out, "- {} cache: {}{freeable}", app.manager(), bytes(anatomy.cache_bytes));
     }
 
     if !app.news.is_empty() {

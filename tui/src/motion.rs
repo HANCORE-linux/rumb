@@ -117,6 +117,7 @@ pub struct Motion {
     holds: Vec<(Target, Instant)>,
     last_activity: Instant,
     omarchy: bool,
+    apt: bool,
     attention: Option<(Instant, Target)>,
     next_look: Option<Instant>,
     looks: u32,
@@ -158,8 +159,13 @@ fn ms(value: u64) -> Duration {
     Duration::from_millis(value)
 }
 
-pub fn command_of(label: &str) -> &str {
+pub fn command_of(label: &str, apt: bool) -> &str {
     match label {
+        "checking repository updates" if apt => "apt full-upgrade -s",
+        "checking Snap updates" => "snap refresh --list",
+        "reading apport reports" => "ls /var/crash",
+        "listing installed packages" if apt => "dpkg-query -W",
+        "measuring the package cache" if apt => "du *.deb",
         "checking repository updates" => "checkupdates",
         "checking AUR updates" => "yay -Qua",
         "checking Flatpak updates" => "flatpak remote-ls --updates",
@@ -187,8 +193,8 @@ pub fn result_of(label: &str, value: &Value) -> String {
     match label {
         "checking repository updates" => count("update", "updates"),
         "checking AUR updates" => count("aur", "aur"),
-        "checking Flatpak updates" | "checking mise updates" => count("update", "updates"),
-        "reading crash reports" => number.map_or_else(|| "failed".to_string(), |n| format!("{} {}", crate::page::thousands(n), if n == 1 { "crash" } else { "crashes" })),
+        "checking Snap updates" | "checking Flatpak updates" | "checking mise updates" => count("update", "updates"),
+        "reading crash reports" | "reading apport reports" => number.map_or_else(|| "failed".to_string(), |n| format!("{} {}", crate::page::thousands(n), if n == 1 { "crash" } else { "crashes" })),
         "reading journal errors" => count("error", "errors"),
         "checking failed units" => count("unit", "units"),
         "checking Hyprland config" => number.map_or_else(|| "failed".to_string(), |n| n.to_string()),
@@ -220,6 +226,10 @@ fn short(name: &str) -> String {
     if name.chars().count() > 14 { format!("{}…", name.chars().take(13).collect::<String>()) } else { name.to_string() }
 }
 
+pub fn log_name(apt: bool) -> &'static str {
+    if apt { "› history.log" } else { "› pacman.log" }
+}
+
 pub fn upgrade_tail(iso: Option<&str>) -> String {
     match iso.filter(|iso| iso.len() >= 16) {
         Some(iso) => format!("upgrade {} {}", &iso[5..10], &iso[11..16]),
@@ -243,6 +253,7 @@ impl Motion {
             holds: Vec::new(),
             last_activity: now,
             omarchy: false,
+            apt: false,
             attention: None,
             next_look: None,
             looks: 0,
@@ -371,11 +382,12 @@ impl Motion {
         }
         self.last_activity = now;
         match event {
-            Event::Start { ref last_upgrade, omarchy, .. } => {
+            Event::Start { ref last_upgrade, omarchy, ref manager, .. } => {
                 self.omarchy = omarchy;
+                self.apt = manager == "apt";
                 let tail = upgrade_tail(last_upgrade.as_deref());
                 let start = self.free(now);
-                let head = "› pacman.log".to_string();
+                let head = log_name(self.apt).to_string();
                 let result = start + TYPE * head.chars().count() as u32 + ms(280);
                 self.line(start, head, tail, Some(result), TYPE);
                 self.cursor = result + GAP;
@@ -386,7 +398,7 @@ impl Motion {
             Event::Step { ref label, .. } => {
                 self.close_open(now);
                 let start = self.free(now);
-                let head = format!("› {}", command_of(label));
+                let head = format!("› {}", command_of(label, self.apt));
                 let index = self.line(start, head, String::new(), None, TYPE);
                 self.open = Some(index);
                 self.last_step = start;
@@ -453,7 +465,7 @@ impl Motion {
                 let name = line.split_whitespace().nth(1).unwrap_or("");
                 let part = Subsystem::ALL.iter().position(|part| *part == Subsystem::of(name)).unwrap_or(6) as u8;
                 let tail = line.trim().to_string();
-                self.live(event_box(event), raw, part, 0, "pacman".into(), tail, now, app);
+                self.live(event_box(event), raw, part, 0, if self.apt { "apt" } else { "pacman" }.into(), tail, now, app);
             }
         }
     }
@@ -570,7 +582,7 @@ impl Motion {
         self.shown_select[pane.index()] = Some(row);
         let (head, tail) = match pane {
             Pane::Updates => match app.visible_updates().get(row) {
-                Some(update) => (format!("▸ {}", update.name), format!("{} → {} · {}", crate::page::short_version(&update.old), crate::page::short_version(&update.new), update.risk)),
+                Some(update) => (format!("▸ {}", update.name), format!("{} · {}", crate::page::moved(&update.old, &update.new, app.apt), update.risk)),
                 None => return,
             },
             Pane::Problems => match app.visible_problems().get(row) {

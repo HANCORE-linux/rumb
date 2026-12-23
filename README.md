@@ -7,7 +7,7 @@
 
 <p align="center">Track software health. Spot trouble early.</p>
 
-<p align="center">A terminal dashboard for Arch Linux and Omarchy: what the next update brings, what is already failing, and the live load of CPU, RAM, GPU and network. It only reads and never asks for root.</p>
+<p align="center">A terminal dashboard for Arch Linux, Omarchy, Ubuntu and Debian: what the next update brings, what is already failing, and the live load of CPU, RAM, GPU and network. It only reads and never asks for root.</p>
 
 <p align="center">
   <img src="docs/scan.gif" alt="The eye glances from tile to tile while the scan runs" width="100%">
@@ -33,6 +33,29 @@ sudo make uninstall                        # uninstall
 
 `make install` puts rumb in `/usr/local`, and `/usr/local/bin` comes before `/usr/bin` in `PATH`. Before you switch to the Omarchy package, run `sudo make uninstall` in the `rumb` folder (clone it again if it is gone), or `rumb` keeps starting the old copy.
 
+## Ubuntu 26.04, from source
+
+```sh
+sudo apt install git make cargo jq
+git clone https://github.com/HANCORE-linux/rumb && cd rumb
+make && sudo make install                  # install
+git pull && make && sudo make install      # update
+sudo make uninstall                        # uninstall
+```
+
+## Debian 13, from source
+
+Debian 13 ships an older Rust than rumb needs, so `rustup` brings a current one.
+
+```sh
+sudo apt install git make gcc jq rustup
+rustup default stable
+git clone https://github.com/HANCORE-linux/rumb && cd rumb
+make && sudo make install                  # install
+git pull && make && sudo make install      # update
+sudo make uninstall                        # uninstall
+```
+
 Run `rumb`. The manual is `man rumb`.
 
 ## Terminals
@@ -40,7 +63,7 @@ Run `rumb`. The manual is `man rumb`.
 rumb draws its page as images.
 
 - foot, kitty and Ghostty are supported.
-- A terminal that cannot show images, such as Alacritty, gets the page in characters: the tiles, the hardware load, the lists and the windows, without the eye.
+- A terminal that cannot show images, such as Alacritty, gets the page in characters: the tiles, the hardware load, the lists and the windows, without the eye. Ubuntu's own terminal shows the page in characters; `sudo apt install foot` brings one that shows the eye.
 - Other terminals are untested.
 
 The window needs at least 80×24 characters. The eye appears from about 150×44, depending on the font; a smaller window shows the values as lines and one list at a time.

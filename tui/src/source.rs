@@ -25,6 +25,9 @@ pub enum Event {
         omarchy: bool,
         #[serde(default)]
         last_upgraded: Vec<String>,
+        /// "apt" on Ubuntu and Debian; pacman does not name itself.
+        #[serde(default)]
+        manager: String,
     },
     Step {
         stage: String,

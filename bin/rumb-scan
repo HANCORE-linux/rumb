@@ -51,7 +51,14 @@ while (($#)); do
   shift
 done
 
-for cmd in jq checkupdates; do
+manager=pacman
+needed=(jq checkupdates)
+if [[ " $(. /etc/os-release 2>/dev/null && printf '%s %s' "${ID:-}" "${ID_LIKE:-}") " =~ \ (debian|ubuntu)\  ]]; then
+  manager=apt
+  needed=(jq apt-get apt-cache dpkg-query)
+fi
+
+for cmd in "${needed[@]}"; do
   if ! command -v "$cmd" >/dev/null; then
     echo "Missing required command: $cmd" >&2
     exit 1
@@ -77,6 +84,15 @@ CORE_PACKAGES=(
   mkinitcpio pacman uwsm sddm pipewire wireplumber cryptsetup btrfs-progs
   m1n1 uboot-asahi omarchy-mac-boot omarchy-hyprland-titlebars
 )
+if [[ $manager == apt ]]; then
+  CORE_PACKAGES=(
+    'linux-image-*' 'linux-modules-*' linux-generic 'linux-generic-*' 'nvidia-*' 'libnvidia-*' 'xserver-xorg-video-nvidia*'
+    'mesa-*' libgl1-mesa-dri libglx-mesa0 libegl-mesa0 libgbm1 'libqt6core6*' 'libqt6gui6*' 'hypr*' 'libaquamarine*'
+    gnome-shell mutter 'libmutter-*' gdm3 kwin-wayland kwin-x11 plasma-workspace sddm lightdm xserver-xorg-core xwayland
+    systemd systemd-sysv 'libsystemd*' udev libc6 libc-bin 'grub-*' 'shim-*' 'initramfs-tools*' dracut dracut-core
+    apt dpkg 'libapt-pkg*' network-manager pipewire wireplumber cryptsetup cryptsetup-initramfs btrfs-progs
+  )
+fi
 
 is_core() {
   local pattern
@@ -87,10 +103,15 @@ is_core() {
   return 1
 }
 
+# A Debian version without what the distribution adds to it, like +dfsg, ubuntu0.1 or +deb13u2.
+upstream_version() {
+  sed -E 's/([+~.]?(dfsg|ds|repack|really)|[+~]?(deb[0-9]|ubuntu|build)).*$//' <<<"$1"
+}
+
 date_version='^(19|20)[0-9]{2}((0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])|[._](0?[1-9]|1[0-2]))([^0-9]|$)'
 
-# Classifies a pacman version change ([epoch:]pkgver-pkgrel) as
-# epoch, major, minor, patch, date, rebuild or other.
+# Classifies a version change ([epoch:]pkgver-pkgrel) as epoch, major, minor, patch, date,
+# rebuild or other; the same version with another Debian revision is a revision.
 bump_kind() {
   local old=$1 new=$2 old_epoch=0 new_epoch=0 i
   local -a a b
@@ -104,7 +125,14 @@ bump_kind() {
 
   old=${old%-*}
   new=${new%-*}
-  if [[ $old == "$new" ]]; then
+  if [[ $manager == apt ]]; then
+    old=$(upstream_version "$old")
+    new=$(upstream_version "$new")
+    if [[ $old == "$new" ]]; then
+      echo revision
+      return
+    fi
+  elif [[ $old == "$new" ]]; then
     echo rebuild
     return
   fi
@@ -133,10 +161,48 @@ bump_kind() {
 
 declare -A owner_cache=()
 
+# Fills owner_cache with one dpkg call. A package may have shipped /lib/x before /lib moved to
+# /usr/lib, so both names are asked; a snap owns what is below its folder.
+apt_owners() {
+  local path other pattern line
+  local -a ask=()
+  local -A owner=()
+  for path; do
+    owner_cache[$path]=""
+    if [[ $path =~ ^/snap/([^/]+)/ ]]; then
+      owner_cache[$path]=${BASH_REMATCH[1]}
+      continue
+    fi
+    [[ $path == /* && ! -d $path ]] || continue
+    for other in "$path" "${path#/usr}" "/usr$path"; do
+      pattern=${other//\\/\\\\}
+      pattern=${pattern//\*/\\*}
+      pattern=${pattern//\?/\\?}
+      ask+=("${pattern//\[/\\[}")
+    done
+  done
+  ((${#ask[@]})) || return 0
+  while IFS= read -r line; do
+    [[ $line == *": /"* && $line != "diversion by "* ]] || continue
+    path=${line#*: }
+    line=${line%%: /*}
+    line=${line%%,*}
+    [[ -n ${owner[$path]+set} ]] || owner[$path]=${line%%:*}
+  done < <(LC_ALL=C dpkg-query -S -- "${ask[@]}" 2>/dev/null)
+  for path; do
+    [[ $path == /* && -z ${owner_cache[$path]} ]] || continue
+    owner_cache[$path]=${owner[$path]:-${owner[${path#/usr}]:-${owner[/usr$path]:-}}}
+  done
+}
+
 # Sets REPLY to the package owning a path, or to "" when no package owns it.
 owner_of() {
   if [[ -z ${owner_cache[$1]+set} ]]; then
-    owner_cache[$1]=$(pacman -Qoq -- "$1" 2>/dev/null | head -n 1)
+    if [[ $manager == apt ]]; then
+      apt_owners "$1"
+    else
+      owner_cache[$1]=$(pacman -Qoq -- "$1" 2>/dev/null | head -n 1)
+    fi
   fi
   REPLY=${owner_cache[$1]}
 }
@@ -166,6 +232,10 @@ owners_of() {
     dirs+=("${dir:-/}")
   done
   ((${#ask[@]})) || return 0
+  if [[ $manager == apt ]]; then
+    apt_owners "${ask[@]}"
+    return
+  fi
   while IFS= read -r line; do
     [[ $line == *" is owned by "* ]] || continue
     path=${line% is owned by *}
@@ -203,6 +273,16 @@ cache_index() {
   local cache_home=${XDG_CACHE_HOME:-$HOME/.cache} dir file base
   local -a dirs files
   kept_in=()
+  if [[ $manager == apt ]]; then
+    for file in "$apt_archives"/*.deb; do
+      [[ -f $file ]] || continue
+      base=${file##*/}
+      base=${base%_*}
+      base=${base//%3a/:}
+      kept_in[${base%%_*}-${base#*_}]=apt
+    done
+    return
+  fi
   mapfile -t dirs < <(pacman-conf CacheDir 2>/dev/null)
   files=("$cache_home"/paru/clone/*/*.pkg.tar.* "$cache_home"/yay/*/*.pkg.tar.*)
   for dir in "${dirs[@]}"; do
@@ -220,11 +300,12 @@ cache_index() {
 }
 
 add_update() {
-  local name=$1 old=$2 new=$3 source=$4 kind=${5:-} risk reason=""
+  local name=$1 old=$2 new=$3 source=$4 kind=${5:-} security=${6:-} risk reason=""
 
   [[ -n $kind ]] || kind=$(bump_kind "$old" "$new")
   if is_core "$name"; then
     case $kind in
+      revision) risk=low; [[ $name == linux-* ]] && risk=medium; reason="critical package, revision" ;;
       epoch|major|minor) risk=high; reason="critical package, $kind version jump" ;;
       rebuild) risk=low; reason="critical package, rebuild" ;;
       *) risk=medium; reason="critical package" ;;
@@ -239,8 +320,9 @@ add_update() {
     reason+="${reason:+, }ships Omarchy migrations"
   fi
 
-  [[ $source == repo || $source == aur ]] && pending[$name]="$old -> $new"
+  [[ $source == repo || $source == aur || $source == snap ]] && pending[$name]="$old -> $new"
   printf '%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\n' "$name" "$old" "$new" "$source" "$kind" "$risk" "$reason" >>"$tmp/updates.tsv"
+  [[ -z $security ]] || printf '%s\n' "$name" >>"$tmp/security.txt"
 }
 
 parse_updates() {
@@ -261,6 +343,7 @@ crash_details() {
   crash_last=$(LC_ALL=C date -d "@$epoch" '+%m-%d %H:%M' 2>/dev/null)
   info=$(LC_ALL=C timeout 5 coredumpctl info "$pid" --no-pager 2>/dev/null) || true
   crash_signal=$(sed -n 's/^ *Signal: [0-9]* (\([A-Z0-9]*\)).*/SIG\1/p' <<<"$info" | head -n 1)
+  [[ -n $crash_signal || $manager == pacman ]] || crash_signal=$(jq -r --arg exe "$exe" '[.[]? | select(.exe == $exe)] | max_by(.time) | .signal // empty' "$tmp/cores.json" 2>/dev/null)
   crash_frames=$(awk '
     /Stack trace of thread/ { thread++; next }
     thread == 1 && /^ *#[0-9]+ / {
@@ -352,8 +435,59 @@ count_source() {
 
 # --- Time windows ---
 
-pacman_log=$(pacman-conf LogFile 2>/dev/null)
-[[ -n $pacman_log ]] || pacman_log=/var/log/pacman.log
+if [[ $manager == apt ]]; then
+  apt_dir=${XDG_CACHE_HOME:-$HOME/.cache}/rumb/apt
+  apt_lists="" apt_archives="" apt_log=""
+  eval "$(apt-config shell apt_lists Dir::State::lists/d apt_archives Dir::Cache::archives/d apt_log Dir::Log::History/f 2>/dev/null)"
+  apt_archives=${apt_archives%/}
+  native=$(dpkg --print-architecture 2>/dev/null)
+else
+  pacman_log=$(pacman-conf LogFile 2>/dev/null)
+  [[ -n $pacman_log ]] || pacman_log=/var/log/pacman.log
+fi
+
+# Retells apt's history as pacman's log, the form the checks read. An upgrade that
+# unattended-upgrades ran is not a full one.
+apt_history() {
+  local -a logs
+  mapfile -t logs < <(printf '%s\n' "$apt_log" "$apt_log".*.gz | sort -rV)
+  zcat -f -- "${logs[@]}" 2>/dev/null | awk -v native=":$native" '
+    function tell(done,   i) {
+      if (at == "") return
+      print at " [PACMAN] Running " command
+      if (command ~ /(apt|apt-get|aptitude|nala) (.* )?(upgrade|full-upgrade|dist-upgrade|safe-upgrade)( |$)/ ||
+        command ~ /role=.(update-packages|role-upgrade-system)/ || (command ~ /role=.role-commit-packages/ && upgrades))
+        print at " [PACMAN] starting full system upgrade"
+      for (i = 1; i <= count; i++) print at " [ALPM] " change[i]
+      if (done && !failed) print at " [ALPM] transaction completed"
+      at = ""
+    }
+    function add(verb, text,   items, total, i, name, version, both) {
+      total = split(text, items, /\), /)
+      for (i = 1; i <= total; i++) {
+        name = version = items[i]
+        sub(/ .*/, "", name)
+        sub(/^[^(]*\(/, "", version)
+        sub(/\)$/, "", version)
+        if (substr(name, length(name) - length(native) + 1) == native) name = substr(name, 1, length(name) - length(native))
+        split(version, both, ", ")
+        version = both[1]
+        if (verb == "upgraded" || verb == "downgraded") version = both[1] " -> " both[2]
+        change[++count] = verb " " name " (" version ")"
+      }
+    }
+    /^Start-Date: / { tell(0); at = "[" $2 "T" $3 "]"; command = ""; count = upgrades = failed = 0 }
+    /^Commandline: / { command = substr($0, 14) }
+    /^Install: / { add("installed", substr($0, 10)) }
+    /^Reinstall: / { add("reinstalled", substr($0, 12)) }
+    /^Upgrade: / { upgrades = 1; add("upgraded", substr($0, 10)) }
+    /^Downgrade: / { add("downgraded", substr($0, 12)) }
+    /^Remove: / { add("removed", substr($0, 9)) }
+    /^Purge: / { add("removed", substr($0, 8)) }
+    /^Error: / { failed = 1 }
+    /^End-Date: / { tell(1) }
+    END { tell(0) }'
+}
 
 last_full_upgrade() {
   awk '
@@ -364,6 +498,10 @@ last_full_upgrade() {
 }
 
 set_baseline() {
+  if [[ $manager == apt ]]; then
+    pacman_log=$tmp/history.log
+    apt_history >"$pacman_log"
+  fi
   last_upgrade_epoch=""
   last_upgrade=$(last_full_upgrade)
   if [[ -n $last_upgrade ]]; then
@@ -410,12 +548,95 @@ emit_start() {
       }' "$pacman_log" 2>/dev/null | head -n 60 | jq -Rsc 'split("\n") | map(select(length > 0))') || upgraded='[]'
   fi
   emit --arg last_upgrade "$(to_iso "$last_upgrade_epoch")" --arg since "$(to_iso "$since_epoch")" \
-    --arg now "$(date --iso-8601=seconds)" --argjson omarchy "$omarchy" --argjson upgraded "${upgraded:-[]}" \
-    '{event: "start", last_upgrade: (if $last_upgrade == "" then null else $last_upgrade end), problems_since: $since, now: $now, omarchy: $omarchy, last_upgraded: $upgraded}'
+    --arg now "$(date --iso-8601=seconds)" --argjson omarchy "$omarchy" --argjson upgraded "${upgraded:-[]}" --arg manager "$manager" \
+    '{event: "start", last_upgrade: (if $last_upgrade == "" then null else $last_upgrade end), problems_since: $since, now: $now, omarchy: $omarchy, last_upgraded: $upgraded}
+      + (if $manager == "pacman" then {} else {manager: $manager} end)'
 }
 emit_start
 
 # --- Pending updates ---
+
+# Fetches the package lists into rumb's own cache, so the system's stay as they are and no hook of
+# the system runs, and reads what a full upgrade would install. A repository that refuses the user
+# keeps the list the system has.
+apt_updates() {
+  local line refused upgrade='^Inst ([^ ]+) \[([^]]+)\] \(([^ ]+) ([^[]*)'
+  if ! mkdir -p "$apt_dir/lists/partial" "$apt_dir/cache/archives/partial" 2>/dev/null; then
+    update_errors+=(repo)
+    return
+  fi
+  {
+    apt-config dump 2>/dev/null | sed -nE 's/^(APT::Update::[A-Za-z-]*Invoke[A-Za-z-]*).*/#clear \1;/p; s/^(Acquire::IndexTargets::deb::[^: ]+)::MetaKey .*/\1::DefaultEnabled "false";/p' |
+      grep -v '::deb::Packages::' | sort -u
+    printf '#clear AptCli::Hooks;\nAcquire::Languages "none";\nAcquire::GzipIndexes "true";\n'
+    printf 'Dir::State::lists "%s";\nDir::Cache "%s";\nDir::Cache::srcpkgcache "";\n' "$apt_dir/lists/" "$apt_dir/cache/"
+  } >"$apt_dir/apt.conf"
+  LC_ALL=C timeout 300 flock -w 60 "$apt_dir/lock" apt-get -c "$apt_dir/apt.conf" update >/dev/null 2>"$tmp/apt.err" || echo 'E: apt-get update' >>"$tmp/apt.err"
+  refused=$(sed -nE 's#.*Failed to fetch https?://([^/ ]+)/.* 401 .*#\1#p' "$tmp/apt.err" | sort -u)
+  while IFS= read -r line; do
+    [[ -n $line ]] && cp -- "${apt_lists%/}/$line"_* "$apt_dir/lists/" 2>/dev/null
+  done <<<"$refused"
+  if [[ -n $refused ]]; then
+    grep -vF -e "$refused" -e 'Some index files failed to download' -e 'E: apt-get update' "$tmp/apt.err" >"$tmp/apt.other"
+    mv "$tmp/apt.other" "$tmp/apt.err"
+  fi
+  if grep -qE '^E: |^W: Failed to fetch ' "$tmp/apt.err" ||
+    ! LC_ALL=C apt-get -c "$apt_dir/apt.conf" -s full-upgrade >"$tmp/apt.txt" 2>/dev/null; then
+    update_errors+=(repo)
+  fi
+  [[ -s $tmp/apt.txt ]] || LC_ALL=C apt-get -c "$apt_dir/apt.conf" -s full-upgrade >"$tmp/apt.txt" 2>/dev/null
+  while IFS= read -r line; do
+    [[ $line =~ $upgrade ]] || continue
+    if [[ ${BASH_REMATCH[4],,} == *security* ]]; then
+      add_update "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" repo "" security
+    else
+      add_update "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" repo
+    fi
+  done <"$tmp/apt.txt"
+}
+
+# Download size and installed-size change of the updates in repo_names
+apt_sizes() {
+  local -a wanted
+  mapfile -t wanted < <(awk -F'\x1f' '$4 == "repo" { print $1 "=" $3 }' "$tmp/updates.tsv")
+  apt-cache -c "$apt_dir/apt.conf" show --no-all-versions -- "${wanted[@]}" >"$tmp/new_info.txt" 2>/dev/null
+  dpkg-query -W -f '${Package}:${Architecture}\t${Installed-Size}\n' -- "${repo_names[@]}" 2>/dev/null >"$tmp/sizes_old.tsv"
+  awk -v native="$native" -v old="$tmp/sizes_old.tsv" '
+    function put(   key) {
+      if (name == "") return
+      key = name ":" (arch == "all" ? "all" : arch)
+      printf "%s\x1f%.0f\x1f%.0f\n", (arch == "all" || arch == native ? name : name ":" arch), size, (installed - before[key]) * 1024
+      name = ""
+    }
+    BEGIN { while ((getline row < old) > 0) { split(row, field, "\t"); before[field[1]] = field[2] } }
+    /^Package: / { name = $2; size = installed = 0 }
+    /^Architecture: / { arch = $2 }
+    /^Size: / { size = $2 }
+    /^Installed-Size: / { installed = $2 }
+    /^$/ { put() }
+    END { put() }' "$tmp/new_info.txt" >"$tmp/sizes.tsv"
+}
+
+snap_updates() {
+  local name version rev old_version old_rev
+  step updates "checking Snap updates"
+  checked+=(snap)
+  if ! LC_ALL=C timeout 30 snap refresh --list >"$tmp/snap_updates.txt" 2>/dev/null; then
+    update_errors+=(snap)
+    done_step updates "checking Snap updates" null
+    return
+  fi
+  LC_ALL=C timeout 30 snap list >"$tmp/snap_installed.txt" 2>/dev/null
+  while read -r name old_version old_rev version rev; do
+    if [[ $old_version == "$version" ]]; then
+      add_update "$name" "$old_version ($old_rev)" "$version ($rev)" snap revision
+    else
+      add_update "$name" "$old_version" "$version" snap "$(manager=snap; bump_kind "$old_version-" "$version-")"
+    fi
+  done < <(awk 'FNR == 1 { next } NR == FNR { installed[$1] = $2 " " $3; next } $1 in installed { print $1, installed[$1], $2, $3 }' \
+    "$tmp/snap_installed.txt" "$tmp/snap_updates.txt")
+  done_step updates "checking Snap updates" "$(count_source snap)"
+}
 
 check_updates() {
   pending=()
@@ -423,17 +644,22 @@ check_updates() {
   aur_unavailable=false
   checked=(repo)
   : >"$tmp/updates.tsv"
+  : >"$tmp/security.txt"
   rm -f "$tmp/sizes.tsv" "$tmp/flatpak_installed.tsv"
   step updates "checking repository updates"
   local repo_out aur_helper aur_out mise_out mise_status checkup_db size_fields name old new
   local -a repo_names
   checkup_db=${TMPDIR:-/tmp}/checkup-db-${UID}/
-  repo_out=$(CHECKUPDATES_DB=$checkup_db checkupdates --nocolor 2>/dev/null)
-  case $? in
-    0) parse_updates repo <<<"$repo_out" ;;
-    2) ;;
-    *) update_errors+=(repo) ;;
-  esac
+  if [[ $manager == apt ]]; then
+    apt_updates
+  else
+    repo_out=$(CHECKUPDATES_DB=$checkup_db checkupdates --nocolor 2>/dev/null)
+    case $? in
+      0) parse_updates repo <<<"$repo_out" ;;
+      2) ;;
+      *) update_errors+=(repo) ;;
+    esac
+  fi
   if [[ " ${update_errors[*]} " == *" repo "* ]]; then
     done_step updates "checking repository updates" null
   else
@@ -442,7 +668,7 @@ check_updates() {
 
   : >"$tmp/new_info.txt"
   foreign_names=""
-  ((check_aur || stream)) && foreign_names=$(pacman -Qqm 2>/dev/null)
+  [[ $manager == pacman ]] && ((check_aur || stream)) && foreign_names=$(pacman -Qqm 2>/dev/null)
   if ((check_aur)) && [[ -n $foreign_names ]]; then
     aur_helper=$(command -v yay || command -v paru || true)
     if [[ -n $aur_helper ]]; then
@@ -464,6 +690,10 @@ check_updates() {
     else
       aur_unavailable=true
     fi
+  fi
+
+  if [[ $manager == apt ]] && command -v snap >/dev/null; then
+    snap_updates
   fi
 
   if command -v flatpak >/dev/null; then
@@ -510,7 +740,9 @@ check_updates() {
   # database checkupdates synced (the system database still has the old versions)
   pending_versions='BEGIN { while ((getline row < pending) > 0) { split(row, field, "\x1f"); expected[field[1]] = field[3] } }'
   mapfile -t repo_names < <(awk -F'\x1f' '$4 == "repo" { print $1 }' "$tmp/updates.tsv")
-  if ((${#repo_names[@]})); then
+  if [[ $manager == apt ]]; then
+    ((${#repo_names[@]})) && apt_sizes
+  elif ((${#repo_names[@]})); then
     size_fields='
       function bytes(text,    parts, unit) {
         split(text, parts, " ")
@@ -533,7 +765,8 @@ check_updates() {
   tsv_json "$tmp/sizes.tsv" name download_bytes installed_delta_bytes |
     jq 'map({key: .name, value: {download_bytes: (.download_bytes | tonumber), installed_delta_bytes: (.installed_delta_bytes | tonumber)}}) | from_entries' >"$tmp/sizes.json"
   tsv_json "$tmp/updates.tsv" name old new source bump risk reason |
-    jq --slurpfile sizes "$tmp/sizes.json" 'map(. + ($sizes[0][.name] // {}))' >"$tmp/updates.json"
+    jq --slurpfile sizes "$tmp/sizes.json" --rawfile security "$tmp/security.txt" '($security | split("\n")) as $security
+      | map(. + (if .source == "snap" then {} else $sizes[0][.name] // {} end) + (if .source == "repo" and (.name | IN($security[])) then {security: true} else {} end))' >"$tmp/updates.json"
   emit --slurpfile updates "$tmp/updates.json" --argjson aur_unavailable "$aur_unavailable" --arg checked "${checked[*]}" --args \
     '{event: "stage", stage: "updates", data: {updates: $updates[0], update_check_errors: $ARGS.positional, aur_unavailable: $aur_unavailable, checked: ($checked | split(" "))}}' \
     "${update_errors[@]}"
@@ -542,22 +775,68 @@ check_updates
 
 # --- Current problems ---
 
+# Ubuntu keeps crashes as apport reports: the last one of each program and user.
+apport_reports() {
+  local file exe signal at
+  for file in /var/crash/*.crash; do
+    [[ -r $file ]] || continue
+    IFS=$'\x1f' read -r exe signal at < <(awk '
+      /^CoreDump:/ { exit }
+      /^ExecutablePath: / { exe = substr($0, 17) }
+      /^SignalName: / { signal = substr($0, 13) }
+      /^Date: / { at = substr($0, 7) }
+      END { print exe "\x1f" signal "\x1f" at }' "$file")
+    at=$(date -d "$at" +%s 2>/dev/null) || at=$(stat -c %Y -- "$file" 2>/dev/null) || continue
+    [[ -n $exe ]] && ((at >= query_start)) && jq -cn --arg exe "$exe" --arg signal "$signal" --argjson at "$at" '{time: ($at * 1000000), pid: 0, exe: $exe, signal: $signal}'
+  done | jq -s .
+}
+
+# The package that brings kernel updates: the one that depends on the running image, or the one
+# named after its flavour. A new kernel is a new package, so the running one never has an update.
+apt_kernel_package() {
+  local running
+  running=$(uname -r)
+  dpkg-query -W -f '${db:Status-Abbrev}\t${Package}\t${Depends}\n' 'linux-image-*' 2>/dev/null |
+    awk -F'\t' -v image="linux-image-$running" -v flavour="linux-image-${running##*-}" -v owner="$1" '
+      $1 !~ /^ii/ { next }
+      index(" " $3 " ", " " image " ") || index(" " $3, " " image ",") { found = $2 }
+      $2 == flavour { named = $2 }
+      END { print found != "" ? found : named != "" ? named : owner }'
+}
+
+# Without the group adm or systemd-journal a user sees the own journal only.
+system_journal_readable() {
+  local id
+  id=$(cat /etc/machine-id 2>/dev/null)
+  [[ -r /var/log/journal/$id/system.journal || -r /run/log/journal/$id/system.journal ]]
+}
+
 collect_problems() {
   local count exe source scope unit fragment package units config_errors day today journal_total failed_total row path
-  local action name time version old kept file first
+  local action name time version old kept file first label
   local -a scope_flag paths rows fragments day_paths
   local -A crash_days=() error_days=()
   problem_errors=()
   : >"$tmp/problems.tsv"
   : >"$tmp/activity.tsv"
   : >"$tmp/cores.json"
-
+  crash_reports=none
   if command -v coredumpctl >/dev/null; then
-    step problems "reading crash reports"
-    if ! LC_ALL=C coredumpctl list --since "@$query_start" --json=short --no-pager >"$tmp/cores.json" 2>"$tmp/cores.err" &&
+    crash_reports=coredumpctl
+  elif [[ $manager == apt && -d /var/crash ]]; then
+    crash_reports=apport
+  fi
+
+  if [[ $crash_reports != none ]]; then
+    [[ $crash_reports == apport ]] && label="reading apport reports" || label="reading crash reports"
+    step problems "$label"
+    if [[ $crash_reports == apport ]]; then
+      apport_reports >"$tmp/cores.json"
+    elif ! LC_ALL=C coredumpctl list --since "@$query_start" --json=short --no-pager >"$tmp/cores.json" 2>"$tmp/cores.err" &&
       ! grep -q 'No coredumps found' "$tmp/cores.err"; then
       problem_errors+=(crashes)
     fi
+    [[ -s $tmp/cores.json ]] || echo '[]' >"$tmp/cores.json"
     jq -r --argjson since "$since_epoch" '.[]? | select(.time / 1000000 >= $since) | .exe // empty | gsub("[[:cntrl:]]"; " ")' "$tmp/cores.json" 2>/dev/null | sort >"$tmp/crashes.txt"
     mapfile -t paths < <(uniq "$tmp/crashes.txt")
     owners_of "${paths[@]}"
@@ -569,15 +848,18 @@ collect_problems() {
       add_problem crash "$exe" "$count" "$package" "$exe" "$crash_signal" "$crash_frames" "$crash_last" "" "$crash_libraries"
     done < <(uniq -c "$tmp/crashes.txt" | sort -rn)
     if [[ " ${problem_errors[*]} " == *" crashes "* ]]; then
-      done_step problems "reading crash reports" null
+      done_step problems "$label" null
     else
-      done_step problems "reading crash reports" "$(jq --argjson since "$since_epoch" '[.[]? | select(.time / 1000000 >= $since)] | length' "$tmp/cores.json" 2>/dev/null || echo 0)"
+      done_step problems "$label" "$(jq --argjson since "$since_epoch" '[.[]? | select(.time / 1000000 >= $since)] | length' "$tmp/cores.json" 2>/dev/null || echo 0)"
     fi
   fi
 
   step problems "reading journal errors"
   journalctl -p err --since "@$query_start" -o json \
     --output-fields=_EXE,SYSLOG_IDENTIFIER,_TRANSPORT,_COMM,MESSAGE,_SYSTEMD_UNIT -q --no-pager >"$tmp/journal.json" 2>/dev/null || problem_errors+=(journal)
+  if [[ $manager == apt && " ${problem_errors[*]} " != *" journal "* ]] && ! system_journal_readable; then
+    problem_errors+=(journal)
+  fi
 
   journal_source='def s: if type == "string" then . else null end;
     def recent: select((.SYSLOG_IDENTIFIER | s) != "systemd-coredump" and (.__REALTIME_TIMESTAMP | tonumber / 1000000) >= $since);
@@ -602,6 +884,7 @@ collect_problems() {
   owners_of "/usr/lib/modules/$(uname -r)/modules.builtin" "${paths[@]}"
   owner_of "/usr/lib/modules/$(uname -r)/modules.builtin"
   kernel_package=$REPLY
+  [[ $manager == apt ]] && kernel_package=$(apt_kernel_package "$kernel_package")
 
   journal_total=0
   while read -r count source; do
@@ -754,17 +1037,147 @@ collect_problems() {
   journalctl --list-boots -o json --no-pager 2>/dev/null |
     jq -c --argjson start "$window_start" '[.[]? | .first_entry / 1000000 | floor | select(. >= $start) | strflocaltime("%F %H:%M")]' >"$tmp/boots.json" 2>/dev/null
   [[ -s $tmp/boots.json ]] || echo '[]' >"$tmp/boots.json"
-  emit --slurpfile problems "$tmp/problems.json" --slurpfile activity "$tmp/activity.json" --slurpfile boots "$tmp/boots.json" --argjson config_errors "$config_errors" --args \
-    '{event: "stage", stage: "problems", data: {problems: $problems[0], activity: $activity[0], boots: $boots[0], problem_check_errors: $ARGS.positional, config_errors: $config_errors}}' \
+  emit --slurpfile problems "$tmp/problems.json" --slurpfile activity "$tmp/activity.json" --slurpfile boots "$tmp/boots.json" --argjson config_errors "$config_errors" \
+    --arg crash_reports "$([[ $manager == pacman ]] || echo "$crash_reports")" --args \
+    '{event: "stage", stage: "problems", data: ({problems: $problems[0], activity: $activity[0], boots: $boots[0], problem_check_errors: $ARGS.positional, config_errors: $config_errors}
+      + (if $crash_reports == "" then {} else {crash_reports: $crash_reports} end))}' \
     "${problem_errors[@]}"
 }
 collect_problems
+
+# Sets the newest installed kernel of the running flavour and the package it comes in.
+apt_kernel() {
+  local newest flavour=${kernel_running##*-}
+  read -r newest kernel_pkg < <(dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' 'linux-image-[0-9]*' 'linux-image-unsigned-[0-9]*' 2>/dev/null |
+    awk -v end="-$flavour" '$1 == "ii" && substr($2, length($2) - length(end) + 1) == end { release = $2; sub(/^linux-image-(unsigned-)?/, "", release); print release, $2 }' | sort -V | tail -n 1)
+  [[ -n $newest ]] || return 0
+  kernel_installed=$newest
+  if [[ $newest != "$kernel_running" && $(printf '%s\n' "$newest" "$kernel_running" | sort -V | tail -n 1) == "$newest" ]]; then
+    reboot_pending=true
+  fi
+}
+
+# Installed packages per component of the distribution, or per origin for other sources;
+# local are those that no source offers.
+apt_repos() {
+  local -a installed
+  mapfile -t installed < <(dpkg-query -W -f '${db:Status-Abbrev} ${binary:Package}\n' 2>/dev/null | awk '$1 ~ /^.i/ { print $2 }')
+  ((${#installed[@]})) || return 0
+  { LC_ALL=C apt-cache -c "$apt_dir/apt.conf" policy; echo '--'; LC_ALL=C apt-cache -c "$apt_dir/apt.conf" policy -- "${installed[@]}"; } 2>/dev/null | awk '
+    /^--$/ { packages = 1; next }
+    !packages && /^ *-?[0-9]+ [a-z+]+:/ { source = $2 " " $3; next }
+    !packages && /^ *release / {
+      origin = component = ""
+      count = split(substr($0, index($0, "release ") + 8), part, ",")
+      for (i = 1; i <= count; i++) {
+        if (part[i] ~ /^o=/) origin = substr(part[i], 3)
+        if (part[i] ~ /^c=/) component = substr(part[i], 3)
+      }
+      name[source] = (origin == "Ubuntu" || origin == "Debian") && component != "" ? component : origin
+      next
+    }
+    packages && /^[^ ].*:$/ { if (open) total["local"]++; open = 1; next }
+    packages && open && /^ +-?[0-9]+ [a-z+]+:/ {
+      key = $2 " " $3
+      if (!(key in name) || name[key] == "") { name[key] = $2; sub(/^[a-z+]+:\/*/, "", name[key]); sub(/\/.*/, "", name[key]) }
+      total[name[key]]++
+      open = 0
+    }
+    END { if (open) total["local"]++; for (key in total) printf "%s\x1f%d\n", key, total[key] }'
+}
+
+# Dependencies of the updates now and after the update, and the installed packages that need them.
+# Of alternatives the installed one counts.
+apt_deps() {
+  dpkg-query -W -f '${db:Status-Abbrev}\t${Package}\t${Architecture}\t${Pre-Depends}\t${Depends}\t${Provides}\n' 2>/dev/null |
+    awk -F'\t' -v native="$native" -v new_info="$tmp/new_info.txt" -v wanted="$tmp/updates.tsv" '
+      function plain(text) { sub(/^ +/, "", text); sub(/[ :(\[].*/, "", text); return text }
+      function names(text,   groups, choices, total, some, i, j, item, out, seen) {
+        kept = 0
+        out = ""
+        split("", seen)
+        total = split(text, groups, ",")
+        for (i = 1; i <= total; i++) {
+          some = split(groups[i], choices, "|")
+          item = plain(choices[1])
+          for (j = 1; j <= some; j++) if (plain(choices[j]) in provided) { item = plain(choices[j]); break }
+          if (item == "" || item in seen) continue
+          seen[item] = 1
+          out = out (out == "" ? "" : ",") item
+          kept++
+        }
+        return out
+      }
+      function missing(from, other,   parts, have, i, count, out) {
+        split("", have)
+        count = split(other, parts, ",")
+        for (i = 1; i <= count; i++) have[parts[i]] = 1
+        count = split(from, parts, ",")
+        out = ""
+        for (i = 1; i <= count; i++) if (parts[i] != "" && !(parts[i] in have)) out = out (out == "" ? "" : ",") parts[i]
+        return out
+      }
+      $1 !~ /^.i/ { next }
+      {
+        id = $3 == "all" || $3 == native ? $2 : $2 ":" $3
+        ids[++installed] = id
+        base[id] = $2
+        needs[id] = $4 ($4 != "" && $5 != "" ? ", " : "") $5
+        provided[$2] = provided[$2] " " $2
+        count = split($6, parts, ",")
+        for (i = 1; i <= count; i++) if (plain(parts[i]) != $2) provided[plain(parts[i])] = provided[plain(parts[i])] " " $2
+      }
+      END {
+        while ((getline row < wanted) > 0) { split(row, field, "\x1f"); if (field[4] == "repo") update[field[1]] = field[3] }
+        for (i = 1; i <= installed; i++) {
+          total = split(needs[ids[i]], groups, /[,|]/)
+          split("", told)
+          for (j = 1; j <= total; j++) {
+            some = split(provided[plain(groups[j])], givers, " ")
+            for (k = 1; k <= some; k++) {
+              if (givers[k] in told || givers[k] == base[ids[i]]) continue
+              told[givers[k]] = 1
+              required[givers[k]] = required[givers[k]] (required[givers[k]] == "" ? "" : ",") ids[i]
+              needed[givers[k]]++
+            }
+          }
+        }
+        while ((getline row < new_info) > 0) {
+          if (row ~ /^Package: /) { name = substr(row, 10); arch = first = "" }
+          else if (row ~ /^Architecture: /) { arch = substr(row, 15); id = arch == "all" || arch == native ? name : name ":" arch }
+          else if (row ~ /^Version: /) version = substr(row, 10)
+          else if (row ~ /^Pre-Depends: /) first = substr(row, 14)
+          else if (row ~ /^Depends: /) then_needs = substr(row, 10)
+          else if (row == "") { keep(); then_needs = "" }
+        }
+        keep()
+        for (id in update) {
+          if (!(id in base)) continue
+          list = names(needs[id])
+          count = kept
+          version = added = dropped = ""
+          if (id in new_version && new_version[id] == update[id]) {
+            old_list = list
+            list = names(new_needs[id])
+            count = kept
+            version = new_version[id]
+            added = missing(list, old_list)
+            dropped = missing(old_list, list)
+          }
+          printf "%s\x1f%d\x1f%d\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\n", id, count, needed[base[id]], list, required[base[id]], version, added, dropped
+        }
+      }
+      function keep() {
+        if (name != "") { new_version[id] = version; new_needs[id] = first (first != "" && then_needs != "" ? ", " : "") then_needs }
+        name = ""
+      }'
+}
 
 collect_anatomy() {
   local os desktop omarchy="" kernel_running kernel_pkg="" kernel_installed="" reboot_pending=false cache_dir cache_bytes=0 cache_freeable paccache_out paccache_bytes foreign day today upgrades_json
   local uptime_seconds nvidia_loaded="" nvidia_installed="" hyprland_running="" hyprland_installed="" hyprland_bin packages explicit orphans
   local cache_home=${XDG_CACHE_HOME:-$HOME/.cache} name old source dir file kept pid exe base lines
-  local -a names upgrades=()
+  local -a names config_names upgrades=()
   local -A per_day=()
 
   os=$(. /etc/os-release 2>/dev/null && printf '%s' "${NAME:-}")
@@ -776,7 +1189,9 @@ collect_anatomy() {
 
   step anatomy "reading the running kernel"
   kernel_running=$(uname -r)
-  if [[ -d /usr/lib/modules/$kernel_running ]]; then
+  if [[ $manager == apt ]]; then
+    apt_kernel
+  elif [[ -d /usr/lib/modules/$kernel_running ]]; then
     kernel_pkg=$(cat "/usr/lib/modules/$kernel_running/pkgbase" 2>/dev/null)
     [[ -n $kernel_pkg ]] && kernel_installed=$(pacman -Q "$kernel_pkg" 2>/dev/null | cut -d' ' -f2)
   else
@@ -786,6 +1201,7 @@ collect_anatomy() {
   if [[ -f $reboot_flag ]] && (($(stat -c %Y "$reboot_flag" 2>/dev/null || echo 0) >= $(awk '/^btime/ { print $2 }' /proc/stat 2>/dev/null || echo 0))); then
     reboot_requested=true
   fi
+  [[ $manager == apt && -f /var/run/reboot-required ]] && reboot_requested=true
   uptime_seconds=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)
   uptime_seconds=${uptime_seconds%.*}
   [[ $uptime_seconds =~ ^[0-9]+$ ]] || uptime_seconds=null
@@ -796,7 +1212,11 @@ collect_anatomy() {
   if [[ -r /sys/module/nvidia/version ]]; then
     step anatomy "reading the loaded nvidia module"
     nvidia_loaded=$(tr -d '[:space:]' </sys/module/nvidia/version 2>/dev/null)
-    nvidia_installed=$(pacman -Q nvidia-utils 2>/dev/null | cut -d' ' -f2)
+    if [[ $manager == apt ]]; then
+      nvidia_installed=$(dpkg-query -W -f '${db:Status-Abbrev} ${Version}\n' 'nvidia-utils-[0-9]*' nvidia-smi 2>/dev/null | awk '$1 == "ii" { print $2; exit }')
+    else
+      nvidia_installed=$(pacman -Q nvidia-utils 2>/dev/null | cut -d' ' -f2)
+    fi
     done_step anatomy "reading the loaded nvidia module" "$(jq -cn --arg loaded "$nvidia_loaded" --arg installed "$nvidia_installed" \
       '{loaded: $loaded, installed: $installed}')"
   fi
@@ -805,29 +1225,47 @@ collect_anatomy() {
     step anatomy "reading the running Hyprland"
     hyprland_running=$(hyprctl version -j 2>/dev/null | jq -r '.version // empty' 2>/dev/null)
     hyprland_bin=$(command -v Hyprland || command -v hyprland || true)
-    [[ -n $hyprland_bin ]] && hyprland_installed=$(LC_ALL=C pacman -Qo "$hyprland_bin" 2>/dev/null | awk '{ print $NF }')
+    if [[ $manager == apt && -n $hyprland_bin ]]; then
+      owner_of "$hyprland_bin"
+      [[ -n $REPLY ]] && hyprland_installed=$(dpkg-query -W -f '${Version}' "$REPLY" 2>/dev/null)
+    elif [[ -n $hyprland_bin ]]; then
+      hyprland_installed=$(LC_ALL=C pacman -Qo "$hyprland_bin" 2>/dev/null | awk '{ print $NF }')
+    fi
     desktop="Hyprland $hyprland_running"
     desktop=${desktop% }
     done_step anatomy "reading the running Hyprland" "$(jq -cn --arg running "$hyprland_running" --arg installed "$hyprland_installed" \
       '{running: $running, installed: $installed}')"
   else
     desktop=${XDG_CURRENT_DESKTOP:-}
+    [[ $manager == apt ]] && desktop=${desktop#ubuntu:}
   fi
 
   step anatomy "listing installed packages"
-  packages=$(pacman -Qq 2>/dev/null | wc -l)
-  explicit=$(pacman -Qqe 2>/dev/null | wc -l)
-  orphan_names=$(pacman -Qqdt 2>/dev/null)
+  if [[ $manager == apt ]]; then
+    packages=$(dpkg-query -W -f '${db:Status-Abbrev}\n' 2>/dev/null | grep -c '^.i')
+    explicit=$(apt-mark showmanual 2>/dev/null | wc -l)
+    orphan_names=$(LC_ALL=C apt-get -c "$apt_dir/apt.conf" -s autoremove 2>/dev/null | awk '$1 == "Remv" { print $2 }')
+  else
+    packages=$(pacman -Qq 2>/dev/null | wc -l)
+    explicit=$(pacman -Qqe 2>/dev/null | wc -l)
+    orphan_names=$(pacman -Qqdt 2>/dev/null)
+  fi
   orphans=$(grep -c . <<<"$orphan_names")
   done_step anatomy "listing installed packages" "$(jq -cn --argjson packages "$packages" --argjson orphans "$orphans" \
     '{packages: $packages, orphans: $orphans}')"
 
   step anatomy "measuring the package cache"
-  cache_dir=$(pacman-conf CacheDir 2>/dev/null | head -n 1)
+  if [[ $manager == apt ]]; then
+    cache_dir=$apt_archives
+  else
+    cache_dir=$(pacman-conf CacheDir 2>/dev/null | head -n 1)
+  fi
   [[ -n $cache_dir && -d $cache_dir ]] && cache_bytes=$(du -sb "$cache_dir" 2>/dev/null | cut -f1)
   [[ $cache_bytes =~ ^[0-9]+$ ]] || cache_bytes=0
   cache_freeable=null
-  if command -v paccache >/dev/null && paccache_out=$(LC_ALL=C paccache -dk1 2>/dev/null); then
+  if [[ $manager == apt ]]; then
+    cache_freeable=$(stat -c %s -- "$cache_dir"/*.deb 2>/dev/null | awk '{ sum += $1 } END { printf "%.0f\n", sum }')
+  elif command -v paccache >/dev/null && paccache_out=$(LC_ALL=C paccache -dk1 2>/dev/null); then
     paccache_bytes=$(awk '
       /no candidate packages found/ { print 0; exit }
       /disk space saved:/ {
@@ -842,8 +1280,12 @@ collect_anatomy() {
   fi
   done_step anatomy "measuring the package cache" "$cache_freeable"
 
-  LC_ALL=C pacman -Sl 2>/dev/null | awk '$4 ~ /^\[installed/ { print $1 }' | sort | uniq -c |
-    awk '{ printf "%s\x1f%d\n", $2, $1 }' >"$tmp/repos.tsv"
+  if [[ $manager == apt ]]; then
+    apt_repos >"$tmp/repos.tsv"
+  else
+    LC_ALL=C pacman -Sl 2>/dev/null | awk '$4 ~ /^\[installed/ { print $1 }' | sort | uniq -c |
+      awk '{ printf "%s\x1f%d\n", $2, $1 }' >"$tmp/repos.tsv"
+  fi
   foreign=$(grep -c . <<<"$foreign_names")
   ((foreign > 0)) && printf 'aur\x1f%d\n' "$foreign" >>"$tmp/repos.tsv"
 
@@ -856,7 +1298,9 @@ collect_anatomy() {
     [[ -n $kept ]] && printf '%s\x1f%s\n' "$name" "$kept" >>"$tmp/cached.tsv"
   done <"$tmp/updates.tsv"
   : >"$tmp/deps.tsv"
-  if ((${#names[@]})); then
+  if [[ $manager == apt ]]; then
+    ((${#names[@]})) && apt_deps >"$tmp/deps.tsv"
+  elif ((${#names[@]})); then
     deps_fields='
       function names(text,   count, parts, i, out, item) {
         kept = 0
@@ -954,16 +1398,23 @@ collect_anatomy() {
   jq -Rn '[inputs | split("\u001f")] | group_by(.[0]) | map({program: (.[0][0] | split("/") | last), files: (map(.[1] + " " + .[2]) | join("|"))})' \
     <"$tmp/stale.tsv" >"$tmp/stale.json"
 
+  config_names=(-name '*.pacnew' -o -name '*.pacsave' -o -name '*.pacsave.[0-9]*')
+  [[ $manager == apt ]] && config_names=(-name '*.dpkg-dist' -o -name '*.dpkg-new' -o -name '*.ucf-dist' -o -name '*.ucf-new')
   while IFS= read -r -d '' file; do
     base=${file%.pac*}
+    [[ $manager == apt ]] && base=${file%.*}
     REPLY=""
     [[ -e $base ]] && owner_of "$base"
     lines=null
     if [[ -r $file && -r $base ]] && command -v diff >/dev/null; then
       lines=$(diff -- "$base" "$file" 2>/dev/null | grep -c '^[<>]')
     fi
+    if [[ $manager == apt ]]; then
+      [[ $lines == 0 ]] && continue
+      [[ -n $REPLY ]] || REPLY=$(awk -v file="$base" '$2 == file { print $1; exit }' /var/lib/ucf/registry 2>/dev/null)
+    fi
     printf '%s\x1f%s\x1f%s\x1f%s\n' "$file" "$REPLY" "$(date -r "$file" +%F)" "$lines"
-  done < <(find /etc \( -name '*.pacnew' -o -name '*.pacsave' -o -name '*.pacsave.[0-9]*' \) -type f -print0 2>/dev/null) >"$tmp/config_files.tsv"
+  done < <(find /etc \( "${config_names[@]}" \) -type f -print0 2>/dev/null) >"$tmp/config_files.tsv"
   tsv_json "$tmp/config_files.tsv" path package date changed_lines | jq 'map(.changed_lines |= fromjson)' >"$tmp/config_files.json"
 
   jq -Rn '[inputs | split("\u001f") | {(.[0]): (.[1] | tonumber)}] | add // {}' <"$tmp/repos.tsv" >"$tmp/repos.json"
@@ -1008,9 +1459,16 @@ journal_line='def s: if type == "string" then . else null end;
 
 collect_news() {
   local news_count i pub pub_epoch title link manual
-  step news "fetching Arch news"
   news_error=0
   : >"$tmp/news.tsv"
+  if [[ $manager == apt ]]; then
+    omarchy_notes=null
+    omarchy_rc=null
+    echo '[]' >"$tmp/news.json"
+    emit '{event: "stage", stage: "news", data: {news: [], news_check_failed: false, news_checked: false, omarchy_notes: null, omarchy_rc: null}}'
+    return
+  fi
+  step news "fetching Arch news"
   if command -v xmllint >/dev/null &&
     curl -fsS --max-time 10 https://archlinux.org/feeds/news/ -o "$tmp/news.xml" 2>/dev/null &&
     [[ $(xmllint --nonet --xpath 'count(/rss/channel)' "$tmp/news.xml" 2>/dev/null) == 1 ]]; then
@@ -1208,7 +1666,9 @@ collect_preflight() {
   snapshot_by=""
   if command -v snapper >/dev/null && [[ -n $(ls -A /etc/snapper/configs 2>/dev/null) ]]; then
     snapper_configured=true
-    if compgen -G '/usr/share/libalpm/hooks/*snap-pac*' >/dev/null; then
+    if [[ $manager == apt ]]; then
+      [[ -f /etc/apt/apt.conf.d/80snapper ]] && ! grep -qE '^DISABLE_APT_SNAPSHOT="?yes' /etc/default/snapper 2>/dev/null && snapshot_by="snapper"
+    elif compgen -G '/usr/share/libalpm/hooks/*snap-pac*' >/dev/null; then
       snapshot_by="snap-pac"
     elif command -v omarchy-snapshot >/dev/null; then
       snapshot_by="omarchy-update"
@@ -1241,7 +1701,12 @@ recheck() {
 
 follow_sources() {
   local journal_pid=""
-  tail -F -n0 --pid=$$ "$pacman_log" 2>/dev/null | sed -u 's/^/L /' &
+  if [[ $manager == apt ]]; then
+    tail -F -n0 --pid=$$ "$apt_log" 2>/dev/null | sed -u 's/^/H /' &
+    tail -F -n0 --pid=$$ /var/log/dpkg.log 2>/dev/null | sed -u 's/^/D /' &
+  else
+    tail -F -n0 --pid=$$ "$pacman_log" 2>/dev/null | sed -u 's/^/L /' &
+  fi
   if command -v journalctl >/dev/null; then
     journalctl -f -n0 -q -p err -o json --output-fields=SYSLOG_IDENTIFIER,_COMM,_EXE,MESSAGE,_TRANSPORT,PRIORITY,_SYSTEMD_UNIT,_SYSTEMD_USER_UNIT 2>/dev/null > >(sed -u 's/^/J /') &
     journal_pid=$!
@@ -1253,11 +1718,12 @@ follow_sources() {
 
 installs_stamp() {
   local data=${XDG_DATA_HOME:-$HOME/.local/share}
+  [[ $manager == apt ]] && stat -c '%n %Y' -- /snap/* 2>/dev/null
   stat -c '%n %Y' -- /var/lib/flatpak/.changed "${FLATPAK_USER_DIR:-$data/flatpak}/.changed" "${MISE_DATA_DIR:-$data/mise}"/installs/* 2>/dev/null
 }
 
 follow_events() {
-  local line status message due=0 timeout file name stamp current next=$((SECONDS + 60))
+  local line status message due=0 timeout file name old new open=0 stamp current next=$((SECONDS + 60))
   stamp=$(installs_stamp)
   trap 'rm -rf "$tmp"' EXIT
   trap 'exit 143' TERM
@@ -1291,6 +1757,39 @@ follow_events() {
         [[ ${BASH_REMATCH[1]} == PACMAN && $message == Running* ]] && continue
         emit --arg line "$message" '{event: "activity", line: $line}'
         [[ $message == "transaction completed" ]] && due=$((SECONDS + 3))
+        ;;
+      'H ')
+        if [[ ${line:2} == 'Start-Date: '* ]]; then
+          open=1
+          due=0
+          emit '{event: "activity", line: "transaction started"}'
+        elif [[ ${line:2} == 'End-Date: '* ]]; then
+          open=0
+          due=$((SECONDS + 3))
+          emit '{event: "activity", line: "transaction completed"}'
+        fi
+        ;;
+      'D ')
+        [[ ${line:2} =~ ^[0-9-]+\ [0-9:]+\ (install|upgrade|remove)\ ([^ ]+)\ ([^ ]+)\ ([^ ]+)$ ]] || continue
+        name=${BASH_REMATCH[2]%":$native"}
+        name=${name%:all}
+        old=${BASH_REMATCH[3]}
+        new=${BASH_REMATCH[4]}
+        case ${BASH_REMATCH[1]} in
+          install) message="installed $name ($new)" ;;
+          remove) message="removed $name ($old)" ;;
+          *)
+            if [[ $old == "$new" ]]; then
+              message="reinstalled $name ($new)"
+            elif dpkg --compare-versions "$new" lt "$old" 2>/dev/null; then
+              message="downgraded $name ($old -> $new)"
+            else
+              message="upgraded $name ($old -> $new)"
+            fi
+            ;;
+        esac
+        emit --arg line "$message" '{event: "activity", line: $line}'
+        ((open)) || due=$((SECONDS + 10))
         ;;
       'J ')
         line=$(jq -c "$journal_line" <<<"${line:2}" 2>/dev/null)
@@ -1336,6 +1835,8 @@ jq -n \
   --argjson problem_errors "$(jq -nc '$ARGS.positional' --args "${problem_errors[@]}")" \
   --argjson disk_total "$disk_total_bytes" \
   --argjson disk_used "$disk_used_bytes" \
+  --arg manager "$manager" \
+  --arg crash_reports "$crash_reports" \
   --args '
   ($updates[0]) as $u
   | ($problems[0]) as $p
@@ -1369,7 +1870,8 @@ jq -n \
         news: ($n | length),
         manual_intervention: ($n | map(select(.manual_intervention)) | length)
       }
-    }' "${update_errors[@]}" >"$tmp/forecast.json"
+    }
+  | if $manager == "pacman" then . else {manager: $manager} + . + {news_checked: false, crash_reports: $crash_reports} end' "${update_errors[@]}" >"$tmp/forecast.json"
 
 if ((stream)); then
   jq -c '{event: "result", forecast: .}' "$tmp/forecast.json"
@@ -1399,7 +1901,7 @@ echo "${bold}Pending updates${reset} ${dim}($total: $high high, $medium medium r
 if ((total == 0 && ${#update_errors[@]} == 0)); then
   echo "  none"
 fi
-name_width=$(awk -F'\x1f' '{ n = length($1) + ($4 == "aur" || $4 == "mise" ? 6 : $4 == "flatpak" ? 10 : 0); if (n > max) max = n } END { print max + 0 }' "$tmp/updates.tsv")
+name_width=$(awk -F'\x1f' '{ n = length($1) + ($4 == "aur" || $4 == "mise" ? 6 : $4 == "flatpak" ? 10 : $4 == "snap" ? 7 : 0); if (n > max) max = n } END { print max + 0 }' "$tmp/updates.tsv")
 for risk in high medium low; do
   case $risk in
     high) color=$red label="HIGH  " ;;
@@ -1413,6 +1915,7 @@ for risk in high medium low; do
       aur) suffix=" (AUR)" ;;
       flatpak) suffix=" (Flatpak)" ;;
       mise) suffix=" (mise)" ;;
+      snap) suffix=" (Snap)" ;;
     esac
     printf '  %s%s%s  %-*s  %s -> %s%s%s\n' "$color" "$label" "$reset" "$name_width" "$name$suffix" "$old" "$new" \
       "${reason:+  $dim}" "${reason:+$reason$reset}"
@@ -1424,6 +1927,7 @@ for source in "${update_errors[@]}"; do
     aur) source_label="AUR" ;;
     flatpak) source_label="Flatpak" ;;
     mise) source_label="mise" ;;
+    snap) source_label="Snap" ;;
   esac
   echo "  ${red}Could not check $source_label updates${reset}"
 done
@@ -1433,12 +1937,16 @@ fi
 echo
 
 # Arch news
-if [[ -n $last_upgrade_epoch ]]; then
+if [[ $manager == apt ]]; then
+  :
+elif [[ -n $last_upgrade_epoch ]]; then
   echo "${bold}Arch news since your last upgrade${reset} ${dim}($(date -d "@$last_upgrade_epoch" '+%F'))${reset}"
 else
   echo "${bold}Arch news from the last 30 days${reset}"
 fi
-if ((news_error)); then
+if [[ $manager == apt ]]; then
+  :
+elif ((news_error)); then
   echo "  ${red}Could not fetch Arch news${reset}"
 elif [[ ! -s $tmp/news.tsv ]]; then
   echo "  none"
@@ -1450,7 +1958,7 @@ else
     echo "      ${dim}$link${reset}"
   done <"$tmp/news.tsv"
 fi
-echo
+[[ $manager == apt ]] || echo
 
 # Current problems: possibly fixed first, then config errors, failed units,
 # crashes and journal errors, each by count
@@ -1501,6 +2009,8 @@ else
 fi
 if [[ $snapshot_by == snap-pac ]]; then
   echo "  ${green}ok${reset}  snap-pac takes a snapshot before each pacman transaction"
+elif [[ $snapshot_by == snapper ]]; then
+  echo "  ${green}ok${reset}  Snapper takes a snapshot before each apt transaction"
 elif [[ $snapshot_by == omarchy-update ]]; then
   echo "  ${yellow}!!${reset}  omarchy-update takes a snapshot first; pacman -Syu takes none"
 elif [[ $snapper_configured == true ]]; then

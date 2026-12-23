@@ -630,7 +630,8 @@ fn run(terminal: &mut DefaultTerminal, options: &Options, script: Option<PathBuf
                 }
                 Action::CopyCommand => {
                     let done = copy_done.clone();
-                    std::thread::spawn(move || done.send((format!("copied {}", page::CACHE_COMMAND), export::copy(page::CACHE_COMMAND.to_string()))));
+                    let command = app.cache_clean();
+                    std::thread::spawn(move || done.send((format!("copied {command}"), export::copy(command.to_string()))));
                     copying += 1;
                 }
                 Action::CopyLink => {
@@ -1540,7 +1541,7 @@ mod tests {
         let now = Instant::now();
         let mut app = crowded_app(now);
         let mut motion = Motion::new(true, now);
-        let start = source::Event::Start { last_upgrade: None, problems_since: "2026-10-21T20:00:00+02:00".into(), now: None, omarchy: false, last_upgraded: Vec::new() };
+        let start = source::Event::Start { last_upgrade: None, problems_since: "2026-10-21T20:00:00+02:00".into(), now: None, omarchy: false, last_upgraded: Vec::new(), manager: String::new() };
         motion.push(start, r#"{"event":"start","problems_since":"2026-10-21T20:00:00+02:00"}"#, &mut app, now);
         let mut looked = Vec::new();
         for frame in 1..=30 * 24 {
@@ -1660,7 +1661,7 @@ mod tests {
             let now = Instant::now();
             let mut app = App::new(false, false, now);
             assert_eq!(stage::counted_since(&app), "COUNT");
-            app.apply(source::Event::Start { last_upgrade: upgrade.map(str::to_string), problems_since: since.into(), now: Some("2026-10-28T09:00:03+01:00".into()), omarchy: false, last_upgraded: Vec::new() }, now);
+            app.apply(source::Event::Start { last_upgrade: upgrade.map(str::to_string), problems_since: since.into(), now: Some("2026-10-28T09:00:03+01:00".into()), omarchy: false, last_upgraded: Vec::new(), manager: String::new() }, now);
             stage::counted_since(&app)
         };
         let upgrade = "2026-10-20T21:10:00+02:00";
@@ -2259,7 +2260,7 @@ mod tests {
     fn a_later_start_moves_the_window_but_not_the_intro() {
         let now = Instant::now();
         let mut app = App::new(false, false, now);
-        let start = |since: &str| source::Event::Start { last_upgrade: Some(since.into()), problems_since: since.into(), now: None, omarchy: false, last_upgraded: Vec::new() };
+        let start = |since: &str| source::Event::Start { last_upgrade: Some(since.into()), problems_since: since.into(), now: None, omarchy: false, last_upgraded: Vec::new(), manager: String::new() };
         app.apply(start("2026-10-01T10:00:00+02:00"), now);
         let first = app.start_at;
         app.apply(start("2026-10-19T12:00:00+02:00"), now + Duration::from_secs(90));
@@ -2412,6 +2413,97 @@ mod tests {
         page::overlay_text(app, &palette::Palette::paper()).unwrap().lines().map(str::to_string).collect()
     }
 
+    fn apt_app(crash_reports: &str) -> App {
+        let now = Instant::now();
+        let mut app = App::new(false, false, now);
+        let start = json!({"event": "start", "last_upgrade": "2026-11-01T20:00:00+01:00", "problems_since": "2026-11-01T20:00:00+01:00", "omarchy": false, "last_upgraded": [], "manager": "apt"});
+        app.apply(serde_json::from_value(start).unwrap(), now);
+        app.apply(stage("updates", json!({"updates": [
+            {"name": "firefox", "old": "154.0-1", "new": "162.0.1-1", "source": "snap", "bump": "major", "risk": "medium", "reason": "major version jump"},
+            {"name": "libgbm1", "old": "26.0.8-1ubuntu0.3", "new": "26.2.4-1ubuntu1~26.04.1", "source": "repo", "bump": "minor", "risk": "high", "reason": "critical package, minor version jump", "download_bytes": 1000, "installed_delta_bytes": 10},
+        ], "checked": ["repo", "snap"]})), now);
+        app.apply(stage("problems", json!({"problems": [], "activity": [], "crash_reports": crash_reports})), now);
+        app.apply(stage("anatomy", json!({"packages": 1513, "explicit": 90, "orphans": 7, "kernel_running": "7.0.0-56-generic", "cache_bytes": 399654, "cache_freeable_bytes": 399654, "repos": {"local": 3},
+            "deps": {"firefox": {"depends": 2, "required_by": 0, "depends_on": ["debconf", "snapd"]}}})), now);
+        app.apply(stage("news", json!({"news": [], "news_check_failed": false, "news_checked": false, "omarchy_notes": null, "omarchy_rc": null})), now);
+        app
+    }
+
+    #[test]
+    fn ubuntu_and_debian_read_their_own_commands() {
+        let app = apt_app("apport");
+        let log: Vec<String> = page::eye_log(&app).0.into_iter().map(|line| format!("{line:?}")).collect();
+        let log = log.join("\n");
+        for command in ["history.log", "apt full-upgrade -s", "snap refresh --list", "ls /var/crash", "dpkg-query -W", "du *.deb"] {
+            assert!(log.contains(command), "{command} missing in {log}");
+        }
+        for command in ["pacman", "checkupdates", "yay", "coredumpctl", "paccache", "archlinux"] {
+            assert!(!log.contains(command), "{command} in {log}");
+        }
+        assert!(!format!("{:?}", page::eye_log(&apt_app("none")).0).contains("/var/crash"));
+        assert!(format!("{:?}", page::eye_log(&apt_app("coredumpctl")).0).contains("coredumpctl list"));
+        assert!(!page::checks(&app).iter().any(|(name, ..)| *name == "news"), "news nobody read are no check");
+    }
+
+    #[test]
+    fn a_snap_names_its_own_commands_and_not_the_package_of_the_same_name() {
+        let mut app = apt_app("none");
+        app.overlay = true;
+        let snap = app.visible_updates().iter().position(|update| update.source == "snap").unwrap();
+        app.select(Pane::Updates, snap as isize);
+        let lines = window(&app);
+        line_at(&lines, "snap refresh firefox");
+        line_at(&lines, "snap revert firefox");
+        assert!(!lines.iter().any(|line| line.contains("debconf")), "{lines:?}");
+        app.tile = Some(4);
+        let lines = window(&app);
+        line_at(&lines, "apt-get clean");
+        assert!(!lines.iter().any(|line| line.contains("paccache")), "{lines:?}");
+    }
+
+    #[test]
+    fn a_new_ubuntu_kernel_is_not_called_a_rebuild() {
+        let now = Instant::now();
+        let kernel = |app: &mut App| {
+            app.apply(stage("problems", json!({"crash_reports": "apport",
+                "problems": [{"kind": "journal", "subject": "kernel", "count": 1, "package": "linux-image-generic", "status": "possibly-fixed", "update": "linux-image-generic 7.0.0-30.30 -> 7.0.0-56.56"}],
+                "activity": [{"date": "2026-12-23", "crashes": 0, "errors": 1, "sources": [{"kind": "journal", "subject": "kernel", "count": 1}],
+                    "changes": [{"action": "upgraded", "name": "linux-libc-dev", "version": "7.0.0-30.30 -> 7.0.0-56.56", "time": "14:21", "cached": "none"}]}]})), now);
+            app.tile = Some(1);
+            app.overlay = true;
+            window(app).join("\n")
+        };
+        let ubuntu = kernel(&mut apt_app("apport"));
+        assert!(ubuntu.contains("linux-libc-dev  7.0.0-30.30 → 7.0.0-56.56"), "{ubuntu}");
+        assert!(ubuntu.contains("linux-image-generic → 7.0.0-56.56"), "{ubuntu}");
+        let arch = kernel(&mut App::new(false, false, now));
+        assert!(arch.contains("linux-libc-dev  7.0.0 rebuild") && arch.contains("linux-image-generic → 7.0.0\n"), "{arch}");
+    }
+
+    #[test]
+    fn crashes_nobody_collects_are_not_counted_as_zero() {
+        let pal = palette::Palette::paper();
+        let shown = |crash_reports: &str| {
+            let now = Instant::now();
+            let mut app = apt_app(crash_reports);
+            app.apply(stage("problems", json!({"problems": [], "crash_reports": crash_reports, "activity": [{"date": "2026-12-23", "crashes": 0, "errors": 2,
+                "sources": [{"kind": "journal", "subject": "/usr/bin/app", "count": 2}], "changes": []}]})), now);
+            let tile = stage::tile(&app, 1, &pal, now);
+            app.tile = Some(1);
+            app.overlay = true;
+            let detail = stage::details(&app, usize::MAX, &pal).expect("a window");
+            (tile.big, tile.sub, detail.right, detail.bars.expect("bars").name, window(&app).join("\n"))
+        };
+        let (big, sub, right, name, copied) = shown("none");
+        assert_eq!((big.as_str(), sub.as_str(), right.as_str(), name), ("2 errors", "2 today", "2 errors", "ERRORS PER DAY"));
+        assert!(!copied.contains("crash"), "{copied}");
+        for known in ["", "coredumpctl", "apport"] {
+            let (big, sub, right, name, copied) = shown(known);
+            assert_eq!((big.as_str(), sub.as_str(), right.as_str(), name), ("0 crashes", "2 errors  ·  2 today", "0 crashes  ·  2 errors", "CRASHES AND ERRORS PER DAY"));
+            assert!(copied.contains("0 crashes · 2 errors"), "{copied}");
+        }
+    }
+
     fn line_at(lines: &[String], text: &str) -> usize {
         lines.iter().position(|line| line.contains(text)).unwrap_or_else(|| panic!("{text:?} missing in {lines:?}"))
     }
@@ -2419,7 +2511,7 @@ mod tests {
     fn rc_app(rc: Value) -> App {
         let now = Instant::now();
         let mut app = App::new(false, false, now);
-        app.apply(source::Event::Start { last_upgrade: None, problems_since: "2026-11-01T20:00:00+01:00".into(), now: None, omarchy: true, last_upgraded: Vec::new() }, now);
+        app.apply(source::Event::Start { last_upgrade: None, problems_since: "2026-11-01T20:00:00+01:00".into(), now: None, omarchy: true, last_upgraded: Vec::new(), manager: String::new() }, now);
         app.apply(stage("updates", json!({"updates": []})), now);
         app.apply(stage("news", json!({"news": [], "news_check_failed": false, "omarchy_notes": null, "omarchy_rc": rc})), now);
         app.tile = Some(3);

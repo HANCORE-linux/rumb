@@ -92,6 +92,7 @@ pub struct List {
     /// The selected row and whether the list has the focus.
     pub chosen: Option<(usize, bool)>,
     pub divided: bool,
+    pub apt: bool,
 }
 
 /// The keys that work now, and at the right what just happened.
@@ -456,7 +457,7 @@ pub fn lines(canvas: &mut Canvas, list: &List, w: f32, h: f32) {
                 canvas.left(20.0, y, 15.5, strong, &cut(name, at - 30.0, first));
                 let room = ((w - 100.0 - at) / second) as usize;
                 let full = format!("{}  →  {}", versions[0], versions[1]);
-                canvas.left(at, y, 14.5, pal.ink2, &if full.chars().count() <= room { full } else { crate::page::versions(&versions[0], &versions[1], room) });
+                canvas.left(at, y, 14.5, pal.ink2, &if full.chars().count() <= room && crate::page::upstream(&versions[0], &versions[1]).is_none() { full } else { crate::page::versions(&versions[0], &versions[1], room, list.apt) });
                 canvas.right(w - 18.0, y, 14.5, *color, risk);
             }
             Row::Problem { name, kind, count, crash, own, .. } => {
@@ -540,7 +541,7 @@ pub fn list(canvas: &mut Canvas, list: &List, w: f32, h: f32) {
                 let [old, new] = versions;
                 let room = ((at[2] - at[1] - 10.0) / second) as usize;
                 let full = format!("{old}  →  {new}");
-                canvas.left(at[1], y, 15.5, pal.ink2, &if full.chars().count() <= room { full } else { crate::page::versions(old, new, room) });
+                canvas.left(at[1], y, 15.5, pal.ink2, &if full.chars().count() <= room && crate::page::upstream(old, new).is_none() { full } else { crate::page::versions(old, new, room, list.apt) });
                 canvas.left(at[2], y, 14.0, pal.ink2, source);
                 canvas.right(w - 18.0, y, 15.0, *color, risk);
             }
