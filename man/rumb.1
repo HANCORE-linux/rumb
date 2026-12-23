@@ -21,50 +21,42 @@ rumb, rumb\-scan \- track software health and spot trouble early
 .RB [ \-\-no\-aur ]
 .SH DESCRIPTION
 .B rumb
-is a terminal dashboard for Arch Linux and Omarchy.
-It shows what the next update brings and what is already failing:
-pending repository, AUR, Flatpak and mise updates ranked by risk,
-and the crashes, failed units, journal errors and Hyprland config errors
-since the last completed full system upgrade,
-each tied to the package that owns it,
-together with the Arch news published since then.
-It also lists your programs that still run files an update replaced,
-and the .pacnew and .pacsave files waiting in
-.IR /etc .
-On Omarchy, a pending Omarchy update also shows what its release notes fix,
-the changes they list, and which new default keys are bound already.
-A release that lists its changes only on the web shows the notes of its newest release candidate.
-On the stable channel, a newer release candidate shows what switching to the rc channel brings:
-the extra packages, the changes its release notes list, and which new default keys are bound already.
+is a terminal dashboard for Arch Linux, Omarchy, Ubuntu and Debian.
+It shows what the next update brings, what is already failing,
+and the live load of CPU, RAM, GPU and network.
+It only reads and never asks for root.
 .PP
-rumb only reads.
-It never runs
-.B sudo
-or asks for root.
-Pending repository updates come from
-.BR checkupdates (8),
-which syncs a temporary copy of the package databases
-and never touches the system's own.
-.PP
-In the middle an eye reads the scan.
-Its pupil types each command that
-.B rumb\-scan
-runs and the answer it gets,
-the raw data runs through the white of the eye,
-and signals carry each result to its tile.
-The eye looks at the tile it is reading.
-When nothing happens for a while,
-the code keeps running, the pupil shows it too,
-and the eye glances around the page now and then.
-.PP
-After the scan rumb keeps following the pacman log and the journal,
+After the scan rumb keeps following the package manager log and the journal,
 and checks again when a package transaction completes.
-.PP
+.SH CHECKS
+.TP
+.B Updates
+Repository, AUR, Snap, Flatpak and mise updates, ranked by risk.
+Security updates are marked on Ubuntu and Debian.
+.TP
+.B Problems
+Crashes, failed units, journal errors and Hyprland config errors
+since the last completed full system upgrade,
+each tied to the package that owns it.
+.TP
+.B Before the update
+Programs that still run files an update replaced,
+and configuration files waiting in
+.IR /etc :
+\&.pacnew and .pacsave,
+or .dpkg-dist, .dpkg-new, .ucf-dist and .ucf-new on Ubuntu and Debian.
+.TP
+.B Arch news
+The news published since the last upgrade, on Arch Linux.
+.TP
+.B Omarchy
+What the release notes of a pending update fix and change,
+and which new default keys are bound already.
+On the stable channel, also what a newer release candidate brings.
+.SH TERMINAL
 The dashboard needs a terminal of at least 80x24.
-A smaller terminal shows the size it needs until the window is large enough.
-A terminal that cannot show pictures, such as Alacritty,
-gets the page in characters: the tiles, the hardware load, the lists and the windows,
-without the eye and its options.
+A terminal that cannot show pictures, such as Alacritty, and tmux
+get the page in characters, without the eye and its options.
 When output is not a terminal or
 .B NO_COLOR
 is set,
@@ -178,17 +170,35 @@ then keep following the package manager log and the journal.
 .PP
 .BR \-\-since " and " \-\-no\-aur
 work as for rumb.
+.PP
+Repository updates come from
+.BR checkupdates (8),
+which syncs a temporary copy of the package databases
+and never touches the system's own.
+On Ubuntu and Debian they come from
+.BR apt\-get (8),
+which syncs package lists of rumb's own and simulates a full upgrade.
 AUR updates are checked with
 .B yay
 or
 .B paru
 when one of them is installed,
 and reported as not checked otherwise.
-Flatpak updates are checked when Flatpak has something installed,
+Snap updates are checked when snap is installed,
+Flatpak updates when Flatpak has something installed,
 and mise updates for the tools in the global mise configuration
 when mise is installed.
+.PP
+Crashes come from
+.BR coredumpctl (1).
+Ubuntu without it has them from the apport reports,
+and Debian without it shows no crashes.
+On Debian, rumb can read the system journal once your user is in the group
+.BR systemd\-journal .
+.PP
 The Arch news needs
-.BR xmllint .
+.B xmllint
+and is read only on Arch Linux.
 The Omarchy release notes are read from the GitHub API,
 only when an Omarchy update is pending.
 .SH ENVIRONMENT
@@ -230,9 +240,22 @@ The package manager log, or the
 that
 .BR pacman.conf (5)
 names.
+.TP
+.IR /var/log/apt/history.log ", " /var/log/dpkg.log
+The package manager logs of Ubuntu and Debian.
+.TP
+.I ~/.cache/rumb/apt
+The package lists that rumb syncs on Ubuntu and Debian.
+.TP
+.I /var/crash
+The apport reports of Ubuntu.
+.TP
+.I /var/run/reboot-required
+The note of Ubuntu and Debian that a reboot is needed.
 .SH SEE ALSO
 .BR pacman (8),
 .BR checkupdates (8),
+.BR apt\-get (8),
 .BR journalctl (1),
 .BR coredumpctl (1),
 .BR systemctl (1)
